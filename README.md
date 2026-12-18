@@ -826,11 +826,13 @@ The manual CI job measured the smallest capture in static mode.
 Discovery tried 106 strings from the data segments and selected the
 first whose report already held the property, with three placed
 occurrences and two distinct referencing functions. Shrink at the same
-attempts and seed took 188.1 seconds and reduced 239926 bytes to
-16160 bytes, a 93.3% cut, while keeping at least two referenced
-distinct guest addresses with two distinct referencing functions. The
-predicate median was 55.0ms before and 53.9ms after over five
-repetitions on each side, so the check did not get faster. The reduced
+attempts and seed took 275.7 seconds in the final run, after 188.1
+seconds in an earlier run that produced the same candidate hash. It
+reduced 239926 bytes to 16160 bytes, a 93.3% cut, while keeping at
+least two referenced distinct guest addresses with two distinct
+referencing functions. The predicate median in the final run was
+87.0ms before and 79.2ms after over five repetitions on each side, so
+the check did not get faster. The reduced
 capture is an investigation fixture for that one question. Static
 mode does not claim it executes like the capture, and no capture bytes
 or offsets from it belong in this repository.
