@@ -351,11 +351,10 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
                 .to_string(),
         );
     }
-    if bare && map_offsets {
-        return Err(
-            "--offsets maps a file this does not write; drop --bare or --offsets".to_string(),
-        );
-    }
+    // `--bare --offsets` is the trimming combination: only the asked-for
+    // bodies, plus the map from their lines back to the wasm bytes. It
+    // needs a destination for the map to sit beside, which the stdout
+    // path below refuses with its own message.
 
     // The spans of what would be written, so a slice of it can be cut exactly.
     // Grepping for the next `fn f<n>` is how a body gets truncated at the wrong
@@ -448,10 +447,14 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
             return Err("--split writes several files, so it needs -o <directory>".to_string());
         }
         if map_offsets {
-            return Err(
+            return Err(if bare {
+                "--bare --offsets writes offsets.json beside the Rust, so it needs \
+                 -o <file.rs> to put the map next to"
+                    .to_string()
+            } else {
                 "--offsets writes offsets.json beside the output, so it needs -o <directory>"
-                    .to_string(),
-            );
+                    .to_string()
+            });
         }
         if only.is_empty() && catalogue.is_none() && !instrument && level == 0 && !bare {
             return codegen::generate(&module).map_err(|error| error.to_string());
@@ -527,15 +530,56 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
         _ => String::new(),
     };
 
+    // How much of the module the output actually carries. Under --only the
+    // lines are mostly stubs, and counting the module's functions as if
+    // they were all in the file is how a trimmed output gets reported as a
+    // full one.
+    let import_count = module.func_imports.len() as u32;
+    let bodies = only
+        .iter()
+        .filter(|index| {
+            **index >= import_count && ((*index - import_count) as usize) < module.funcs.len()
+        })
+        .count();
+    let scope = if bare {
+        format!(
+            "{bodies} bodies of {} functions, no stubs",
+            module.funcs.len()
+        )
+    } else if !only.is_empty() {
+        format!(
+            "{bodies} bodies and {} stubs of {} functions",
+            module.funcs.len() - bodies,
+            module.funcs.len()
+        )
+    } else {
+        format!("{} functions", module.funcs.len())
+    };
+
     // A single-file destination gets the Rust; the index needs a directory to
-    // live beside it.
+    // live beside it. The offsets map, when asked for, sits beside the file
+    // instead of being dropped with the rest of the generated files.
     if single_file {
         std::fs::write(&destination, &files[0].contents)
             .map_err(|error| format!("writing {destination}: {error}"))?;
+        let mut beside = String::new();
+        if map_offsets {
+            let parent = Path::new(&destination)
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map_or_else(|| Path::new(".").to_path_buf(), Path::to_path_buf);
+            let offsets = files
+                .iter()
+                .find(|file| file.name == "offsets.json")
+                .ok_or("the generator wrote no offsets map")?;
+            let at = parent.join("offsets.json");
+            std::fs::write(&at, &offsets.contents)
+                .map_err(|error| format!("writing {}: {error}", at.display()))?;
+            beside = format!(" plus {}", at.display());
+        }
         return Ok(format!(
-            "wrote {destination} ({} lines, {} functions)\n{stubbed}{note}",
-            files[0].contents.lines().count(),
-            module.funcs.len()
+            "wrote {destination} ({} lines, {scope}){beside}\n{stubbed}{note}",
+            files[0].contents.lines().count()
         ));
     }
 
@@ -548,9 +592,8 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
             .map_err(|error| format!("writing {}: {error}", at.display()))?;
     }
     Ok(format!(
-        "wrote {destination}/ ({} Rust files plus names.json, {lines} lines, {} functions)\n{stubbed}{note}",
+        "wrote {destination}/ ({} Rust files plus names.json, {lines} lines, {scope})\n{stubbed}{note}",
         files.len() - 1,
-        module.funcs.len()
     ))
 }
 
@@ -643,7 +686,7 @@ fn investigate(arguments: &[String]) -> Result<String, String> {
     }
 
     let mut out = format!(
-        "{} functions ({} imported), sha256 {}\n",
+        "{} functions ({} imported), sha256 {}\nindices and offsets below are for this sha256 only\n",
         report.module.functions, report.module.imports, report.module.sha256
     );
     for anchor in &report.strings {
@@ -753,7 +796,7 @@ fn investigate(arguments: &[String]) -> Result<String, String> {
             .collect();
         let _ = writeln!(
             out,
-            "\nread them: unwasm decompile {path} --only {} --bare",
+            "\nread them: unwasm decompile {path} --only {} --bare --offsets -o slice.rs",
             ids.join(",")
         );
     }
@@ -2284,7 +2327,9 @@ usage: unwasm decompile <module.wasm> [-o <out>] [--level <n>] [--split <n>]
   --signatures <file>  name library code using a catalogue from `signatures`
   --stub-recognised  with --signatures: leave recognised bodies out
   --instrument-stores  route every memory write through the watchpoint runtime
-  --offsets      also write offsets.json: which wasm bytes made each line
+  --offsets      also write offsets.json: which wasm bytes made each line.
+                 With --bare and -o <file.rs> the map sits beside the slice
+                 and covers only the bodies written.
 
 A directory output also gets `names.json`: every function's index, name, file,
 line and table slots.",
@@ -2443,7 +2488,8 @@ trim afterwards.
 The brief form prints one screen. `--json` prints the versioned report
 (schema `unwasm-investigation/1`), deterministic and with no path in it,
 for an agent or a script to consume. Read the resolved functions with
-`unwasm decompile <module.wasm> --only <indices> --bare`.",
+`unwasm decompile <module.wasm> --only <indices> --bare --offsets -o slice.rs`
+writes only those bodies plus `offsets.json` beside them.",
     ),
     (
         "inspect",

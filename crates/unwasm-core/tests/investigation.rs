@@ -1132,3 +1132,108 @@ fn the_hash_the_report_carries_is_s256_of_the_module_and_the_body() {
         Some(digest(&wasm[start..start + length]).as_str())
     );
 }
+
+/// The trace shape from the field: a wrapper reaching its callee by a
+/// direct call, and a builder that sits in a table slot with no direct
+/// caller at all. Neither fact licenses the other conclusion.
+const TRACE: &str = r#"(module
+    (import "env" "log" (func (param i32)))
+    (memory (export "memory") 1)
+    (type $unary (func (param i32) (result i32)))
+    (func (export "helper") (param i32) (result i32)
+        local.get 0 i32.const 2 i32.mul)
+    (func (export "wrapper") (param i32) (result i32)
+        local.get 0 call 1)
+    (func (param i32) (result i32) local.get 0 i32.const 1 i32.add)
+    (func (param i32) (result i32)
+        local.get 0 i32.const 0 call_indirect (type $unary))
+    (table 8 funcref)
+    (elem (i32.const 5) func 3 4))"#;
+
+#[test]
+fn a_direct_trace_and_a_slot_only_function_are_not_the_same_claim() {
+    let wasm = common::assemble("trace-flow", TRACE);
+    let module = Module::parse(&wasm).expect("valid");
+    let analysis = analysis::analyse(&module);
+    // Indices: 0 import, 1 helper, 2 wrapper, 3 slot-only, 4 dispatcher.
+    let report = investigation::investigate(
+        &module,
+        &analysis,
+        &wasm,
+        &investigation::Request {
+            funcs: vec![2, 3],
+            ..Default::default()
+        },
+        &digest,
+    );
+    let wrapper = &report.functions[0];
+    let slot_only = &report.functions[1];
+    assert_eq!(wrapper.index, 2);
+    assert_eq!(
+        wrapper.callees,
+        [1],
+        "the wrapper calls the helper directly"
+    );
+    assert_eq!(slot_only.index, 3);
+    assert_eq!(slot_only.table_slots, [5]);
+    assert!(
+        slot_only.callers.is_empty(),
+        "a slot is not a direct caller, and zero direct callers is not \
+         unreachable: {slot_only:?}"
+    );
+    assert!(
+        slot_only.indirect_candidates_from.contains(&(4, 0)),
+        "the dispatcher could reach it through the table: {slot_only:?}"
+    );
+    // The call instruction itself: operator 1 of the wrapper is the call,
+    // and its file offset holds the call opcode.
+    let wrapper_body = &module.funcs[1];
+    let (offset, _) = wrapper_body.offsets[1];
+    assert_eq!(wasm[offset as usize], 0x10, "call opcode at {offset}");
+    assert_eq!(&wrapper_body.body[1], &unwasm_core::module::Op::Call(1));
+    // The report's body slice for the wrapper starts at its first operator.
+    assert_eq!(wrapper.body_file_offset, Some(wrapper_body.offsets[0].0));
+}
+
+#[test]
+fn the_same_index_in_a_different_build_has_a_different_hash() {
+    // Two builds, same shape, one constant apart. The index is the same
+    // number in both, which is exactly why the module sha256 travels with
+    // every report: it is what makes crossing the two detectable.
+    let one = common::assemble("hash-build-one", SAMPLE);
+    let two_wat = SAMPLE.replace("wrapping_mul(2i32)", "x").replace(
+        "local.get 0 i32.const 2 i32.mul",
+        "local.get 0 i32.const 7 i32.mul",
+    );
+    let two = common::assemble("hash-build-two", &two_wat);
+    assert_ne!(one, two);
+
+    let report = |bytes: &[u8]| {
+        let module = Module::parse(bytes).expect("valid");
+        let analysis = analysis::analyse(&module);
+        investigation::investigate(
+            &module,
+            &analysis,
+            bytes,
+            &investigation::Request {
+                funcs: vec![1],
+                ..Default::default()
+            },
+            &digest,
+        )
+    };
+    let (first, second) = (report(&one), report(&two));
+    assert_ne!(first.module.sha256, second.module.sha256);
+    assert_ne!(
+        first.functions[0].body_sha256, second.functions[0].body_sha256,
+        "same index, different bytes: only the hashes say so"
+    );
+    assert!(
+        first
+            .limits
+            .iter()
+            .any(|limit| limit.contains("valid only for")),
+        "{:?}",
+        first.limits
+    );
+}

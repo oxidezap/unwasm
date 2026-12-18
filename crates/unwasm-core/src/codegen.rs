@@ -1299,7 +1299,8 @@ impl<'a> Generator<'a> {
             self.out.push_str(&body);
         }
         let index = self.index_json();
-        Ok(vec![
+        let offsets = self.map_offsets.then(|| self.offsets_json());
+        let mut files = vec![
             GeneratedFile {
                 name: "mod.rs".to_string(),
                 contents: self.out,
@@ -1308,7 +1309,17 @@ impl<'a> Generator<'a> {
                 name: "names.json".to_string(),
                 contents: index,
             },
-        ])
+        ];
+        // A bare slice with its map: the lines are only the asked-for
+        // bodies, so the spans are only theirs, and a reader can check a
+        // line against the bytes that made it without the stubs in between.
+        if let Some(offsets) = offsets {
+            files.push(GeneratedFile {
+                name: "offsets.json".to_string(),
+                contents: offsets,
+            });
+        }
+        Ok(files)
     }
 
     fn run(mut self) -> Result<Vec<GeneratedFile>> {

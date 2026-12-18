@@ -223,6 +223,8 @@ pub fn investigate(
     let total = (module.func_imports.len() + module.funcs.len()) as u32;
 
     let mut limits = vec![
+        "function indices, guest addresses and file offsets are valid only for          the module sha256 at the top of this report; evidence from a module          with a different sha256 does not transfer"
+            .to_string(),
         "string references are exact i32.const pushes of a guest address; \
          an address built by arithmetic is not followed"
             .to_string(),
