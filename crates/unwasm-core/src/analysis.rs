@@ -1032,7 +1032,7 @@ fn static_data_span(
             None => placements.get(&(index as u32))?.address,
         };
         low = low.min(base);
-        high = high.max(base + segment.bytes.len() as i32);
+        high = high.max(base.saturating_add(segment.bytes.len() as i32));
     }
     (low <= high).then_some((low, high))
 }
@@ -2709,28 +2709,44 @@ impl<'a> DataImage<'a> {
     pub fn of(module: &'a Module, placements: &std::collections::BTreeMap<u32, Placement>) -> Self {
         let mut segments = Vec::new();
         for (index, segment) in module.datas.iter().enumerate() {
-            let (base, active) = match segment.offset {
-                Some(ConstExpr::I32(base)) => (base as u32, true),
+            // A placement records the range one `memory.init` copied:
+            // bytes before its source offset and past its length were
+            // never written to memory, so they have no guest address
+            // however readable they are in the file.
+            let (base, active, bytes, file_offset) = match segment.offset {
+                Some(ConstExpr::I32(base)) => (
+                    base as u32,
+                    true,
+                    segment.bytes.as_slice(),
+                    segment.file_offset,
+                ),
                 Some(_) => continue,
                 None => match placements.get(&(index as u32)) {
-                    // The placement records where a *part* of the segment went;
-                    // the segment's own start is that much earlier.
                     Some(placement) => {
-                        match (placement.address as u32).checked_sub(placement.offset) {
-                            Some(base) => (base, false),
-                            None => continue,
-                        }
+                        let start = placement.offset as usize;
+                        let end = start
+                            .saturating_add(placement.length as usize)
+                            .min(segment.bytes.len());
+                        let Some(slice) = segment.bytes.get(start..end) else {
+                            continue;
+                        };
+                        (
+                            placement.address as u32,
+                            false,
+                            slice,
+                            segment.file_offset + placement.offset,
+                        )
                     }
                     None => continue,
                 },
             };
-            if !segment.bytes.is_empty() {
+            if !bytes.is_empty() {
                 segments.push(Placed {
                     index: index as u32,
                     base,
-                    bytes: segment.bytes.as_slice(),
+                    bytes,
                     active,
-                    file_offset: segment.file_offset,
+                    file_offset,
                 });
             }
         }
@@ -2805,13 +2821,15 @@ impl<'a> DataImage<'a> {
     #[must_use]
     pub fn bytes(&self, address: i32, length: usize) -> Option<&'a [u8]> {
         let address = address as u32;
-        let at = self
-            .segments
-            .partition_point(|placed| placed.base <= address)
-            .checked_sub(1)?;
-        let placed = &self.segments[at];
-        let within = (address - placed.base) as usize;
-        placed.bytes.get(within..within.checked_add(length)?)
+        // The first segment covering the whole range, which is the same
+        // segment `locate` names for its first byte. Taking the last
+        // segment whose base is at or below the address paired one
+        // segment's file offset with another segment's bytes wherever
+        // segments overlapped.
+        self.segments.iter().find_map(|placed| {
+            let within = address.checked_sub(placed.base)? as usize;
+            placed.bytes.get(within..within.checked_add(length)?)
+        })
     }
 
     /// The 32-bit little-endian word at an address.
@@ -2908,9 +2926,12 @@ impl<'a> DataImage<'a> {
     #[must_use]
     pub fn text(&self, address: i32) -> Option<String> {
         let mut out = Vec::new();
-        let mut cursor = address;
+        // An unsigned cursor: a string ending at `i32::MAX` crosses the
+        // sign boundary, and a signed one panicked there in checked
+        // builds and wrapped to a negative address in unchecked ones.
+        let mut cursor = address as u32;
         loop {
-            let byte = *self.bytes(cursor, 1)?.first()?;
+            let byte = *self.bytes(cursor as i32, 1)?.first()?;
             if byte == 0 {
                 break;
             }
@@ -2918,7 +2939,7 @@ impl<'a> DataImage<'a> {
                 return None;
             }
             out.push(byte);
-            cursor += 1;
+            cursor = cursor.checked_add(1)?;
         }
         (!out.is_empty()).then(|| String::from_utf8_lossy(&out).into_owned())
     }
@@ -2929,9 +2950,9 @@ impl<'a> DataImage<'a> {
         let bytes = self.bytes(address, 1)?;
         let _ = bytes;
         let mut out = Vec::new();
-        let mut cursor = address;
+        let mut cursor = address as u32;
         loop {
-            let byte = *self.bytes(cursor, 1)?.first()?;
+            let byte = *self.bytes(cursor as i32, 1)?.first()?;
             if byte == 0 {
                 break;
             }
@@ -2939,7 +2960,7 @@ impl<'a> DataImage<'a> {
                 return None;
             }
             out.push(byte);
-            cursor += 1;
+            cursor = cursor.checked_add(1)?;
         }
         (!out.is_empty()).then(|| String::from_utf8_lossy(&out).into_owned())
     }

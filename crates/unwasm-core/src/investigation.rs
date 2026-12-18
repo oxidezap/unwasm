@@ -444,7 +444,13 @@ fn fact(
         None => match analysis.derived_names.get(&index) {
             Some(derived) => (
                 Some(derived.name.clone()),
-                "derived_message",
+                // The compiler's own `__func__` from an assert is not a
+                // guess from a log line, and the report keeps the two
+                // apart because their evidence differs.
+                match derived.source {
+                    crate::analysis::NameSource::Assert => "derived_assert",
+                    crate::analysis::NameSource::Message { .. } => "derived_message",
+                },
                 Some(derived.evidence.clone()),
             ),
             None => (None, "none", None),
@@ -496,11 +502,11 @@ fn fact(
         for (caller, types) in &analysis.call_graph.calls_indirectly {
             // Structural again, for the reason above: the caller's type
             // index need not be this function's type index.
-            if types
+            for ty in types
                 .iter()
-                .any(|ty| module.types.get(*ty as usize) == Some(own))
+                .filter(|ty| module.types.get(**ty as usize) == Some(own))
             {
-                indirect_candidates_from.push((*caller, type_index.expect("checked above")));
+                indirect_candidates_from.push((*caller, *ty));
             }
         }
     }

@@ -352,6 +352,12 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
                 .to_string(),
         );
     }
+    if spans && map_offsets {
+        return Err(
+            "--spans prints where bodies would go instead of writing the offsets              map; drop --offsets or --spans"
+                .to_string(),
+        );
+    }
     // `--bare --offsets` is the trimming combination: only the asked-for
     // bodies, plus the map from their lines back to the wasm bytes. It
     // needs a destination for the map to sit beside, which the stdout
@@ -582,19 +588,39 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
     // live beside it. The offsets map, when asked for, sits beside the file
     // instead of being dropped with the rest of the generated files.
     if single_file {
-        std::fs::write(&destination, &files[0].contents)
-            .map_err(|error| format!("writing {destination}: {error}"))?;
-        let mut beside = String::new();
-        if map_offsets {
+        // The offsets sidecar is new behaviour only for the bare slice
+        // combination. A plain single-file decompile keeps its old
+        // contract (the Rust file, nothing beside it), so an existing
+        // `offsets.json` there is neither overwritten nor an error that
+        // arrives after the Rust was already replaced.
+        let sidecar = (bare && map_offsets).then(|| {
             let parent = Path::new(&destination)
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .map_or_else(|| Path::new(".").to_path_buf(), Path::to_path_buf);
+            parent.join("offsets.json")
+        });
+        if let Some(at) = &sidecar {
+            let same = |a: &Path, b: &Path| {
+                let canon =
+                    |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                canon(a) == canon(b)
+            };
+            if same(Path::new(path), at) {
+                return Err(format!(
+                    "the offsets map would be written over the module itself ({})",
+                    at.display()
+                ));
+            }
+        }
+        std::fs::write(&destination, &files[0].contents)
+            .map_err(|error| format!("writing {destination}: {error}"))?;
+        let mut beside = String::new();
+        if let Some(at) = &sidecar {
             let offsets = files
                 .iter()
                 .find(|file| file.name == "offsets.json")
                 .ok_or("the generator wrote no offsets map")?;
-            let at = parent.join("offsets.json");
             // The map names the file its lines are in. Written unchanged
             // it would point at a `mod.rs` that was never written, beside
             // a slice.rs that was.
@@ -606,7 +632,7 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
                 "\"file\": \"mod.rs\"",
                 &format!("\"file\": \"{}\"", json_escape(&destination_name)),
             );
-            std::fs::write(&at, &contents)
+            std::fs::write(at, &contents)
                 .map_err(|error| format!("writing {}: {error}", at.display()))?;
             beside = format!(" plus {}", at.display());
         }
@@ -617,6 +643,19 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
     }
 
     let directory = Path::new(&destination);
+    if map_offsets {
+        let sidecar = directory.join("offsets.json");
+        let same = {
+            let canon = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            canon(Path::new(path)) == canon(&sidecar)
+        };
+        if same {
+            return Err(format!(
+                "the offsets map would be written over the module itself ({})",
+                sidecar.display()
+            ));
+        }
+    }
     std::fs::create_dir_all(directory)
         .map_err(|error| format!("creating {destination}: {error}"))?;
     for file in &files {
@@ -624,9 +663,18 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
         std::fs::write(&at, &file.contents)
             .map_err(|error| format!("writing {}: {error}", at.display()))?;
     }
+    let rust_files = files
+        .iter()
+        .filter(|file| file.name.ends_with(".rs"))
+        .count();
+    let jsons: Vec<&str> = files
+        .iter()
+        .map(|file| file.name.as_str())
+        .filter(|name| name.ends_with(".json"))
+        .collect();
     Ok(format!(
-        "wrote {destination}/ ({} Rust files plus names.json, {lines} lines, {scope})\n{stubbed}{note}",
-        files.len() - 1,
+        "wrote {destination}/ ({rust_files} Rust files plus {}, {lines} lines, {scope})\n{stubbed}{note}",
+        jsons.join(", ")
     ))
 }
 
@@ -639,7 +687,10 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
 /// their signatures, slots, callers and body hashes, and the trimming
 /// step after it is an ordinary `--only … --bare` decompile.
 fn investigate(arguments: &[String]) -> Result<String, String> {
-    if wants_help(arguments) {
+    if wants_help_as_option(
+        arguments,
+        &["--string", "--func", "--address", "-o", "--output"],
+    ) {
         return help_for("investigate");
     }
     let (path, rest_args) = positional(arguments, "investigate")?;
@@ -665,14 +716,8 @@ fn investigate(arguments: &[String]) -> Result<String, String> {
             "--address" => {
                 let value = rest.next().ok_or("--address needs a number")?;
                 request.addresses.push(
-                    value
-                        .trim()
-                        .strip_prefix("0x")
-                        .map_or_else(
-                            || value.trim().parse::<i32>(),
-                            |hex| i32::from_str_radix(hex, 16),
-                        )
-                        .map_err(|_| format!("--address takes a number, not `{value}`"))?,
+                    parse_guest_address(value)
+                        .ok_or_else(|| format!("--address takes a number, not `{value}`"))?,
                 );
             }
             "--json" => json = true,
@@ -789,9 +834,11 @@ fn investigate(arguments: &[String]) -> Result<String, String> {
     for function in &report.functions {
         let mut line = format!("f{}", function.index);
         if let Some(name) = &function.name {
-            line.push_str(&format!(" {name}"));
+            line.push_str(&format!(" {}", brief_word(name)));
             if function.name_source == "derived_message" {
                 line.push_str(" (name guessed from a message)");
+            } else if function.name_source == "derived_assert" {
+                line.push_str(" (name from an assert's __func__)");
             }
         }
         if let Some(signature) = &function.signature {
@@ -825,9 +872,16 @@ fn investigate(arguments: &[String]) -> Result<String, String> {
             );
         }
     }
-    if !report.functions.is_empty() {
-        let ids: Vec<String> = report
-            .functions
+    // Only defined functions have a body to read. An import stays in the
+    // report above, but suggesting it for `--only` would write a
+    // diagnostic where a body was promised.
+    let defined: Vec<&unwasm_core::investigation::FunctionFact> = report
+        .functions
+        .iter()
+        .filter(|function| function.import.is_none() && function.body_sha256.is_some())
+        .collect();
+    if !defined.is_empty() {
+        let ids: Vec<String> = defined
             .iter()
             .map(|function| function.index.to_string())
             .collect();
@@ -877,6 +931,31 @@ fn json_escape(text: &str) -> String {
         }
     }
     out
+}
+
+/// A guest address as written on the command line: signed decimal, or
+/// hex over the whole wasm32 range (`0x80000000` is `-2147483648` here,
+/// the same guest address the `data` command accepts).
+fn parse_guest_address(value: &str) -> Option<i32> {
+    let value = value.trim();
+    if let Some(hex) = value.strip_prefix("0x") {
+        u32::from_str_radix(hex, 16).ok().map(|bits| bits as i32)
+    } else {
+        let signed = value.parse::<i64>().ok()?;
+        (i64::from(i32::MIN)..=i64::from(u32::MAX))
+            .contains(&signed)
+            .then_some(signed as i32)
+    }
+}
+
+/// One brief line's worth of module-controlled text. Names come from
+/// the module (exports, derived strings), and a name carrying a newline
+/// or a terminal escape would forge lines in a report meant to be read
+/// as evidence, so control characters are shown as `?`.
+fn brief_word(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .collect()
 }
 
 fn join_numbers(values: &[u32]) -> String {
@@ -2300,6 +2379,29 @@ fn stores(arguments: &[String]) -> Result<String, String> {
             if report.lost.len() > 6 { ", …" } else { "" }
         )
     })
+}
+
+/// Whether the arguments ask for help in an option position.
+///
+/// A token consumed as an option's value is data, not a request for
+/// help: `--string '--help'` searches for that text. Only a help token
+/// that no preceding option consumes counts.
+fn wants_help_as_option(arguments: &[String], taking_values: &[&str]) -> bool {
+    let mut consumes_next = false;
+    for argument in arguments {
+        if consumes_next {
+            consumes_next = false;
+            continue;
+        }
+        if taking_values.contains(&argument.as_str()) {
+            consumes_next = true;
+            continue;
+        }
+        if argument == "-h" || argument == "--help" {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the arguments ask for help rather than for work.

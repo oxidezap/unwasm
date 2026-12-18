@@ -2673,8 +2673,13 @@ impl<'a> Generator<'a> {
                 return_type(ty)
             );
             let import_count = self.module.func_imports.len() as u32;
+            // By signature, not by index: the type section can declare
+            // the same signature twice, and a call naming one index
+            // legitimately reaches a function declared with the other.
+            // Matching on the index left such a call trapping on a type
+            // mismatch the module never asked for.
             for (at, func) in self.module.funcs.iter().enumerate() {
-                if func.type_index != type_index {
+                if self.module.types.get(func.type_index as usize) != Some(ty) {
                     continue;
                 }
                 let index = import_count + at as u32;
@@ -2686,7 +2691,7 @@ impl<'a> Generator<'a> {
                 );
             }
             for (index, import) in self.module.func_imports.iter().enumerate() {
-                if import.type_index != type_index {
+                if self.module.types.get(import.type_index as usize) != Some(ty) {
                     continue;
                 }
                 let _ = writeln!(
@@ -3395,7 +3400,13 @@ impl<'a> Body<'a> {
             }
             if self.map_offsets && self.emitted_lines() > before {
                 if let (Some(start), Some((offset, length))) = (self.pending, span) {
-                    self.spans.push((before, start, offset + length - start));
+                    // One entry per line this operator emitted. Spilling
+                    // an operand writes a temporary line before the line
+                    // that consumes it, and a map with only the first of
+                    // them has no entry for the consuming line at all.
+                    for line in before..self.emitted_lines() {
+                        self.spans.push((line, start, offset + length - start));
+                    }
                 }
                 self.pending = None;
             }

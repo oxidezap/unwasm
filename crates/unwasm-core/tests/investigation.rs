@@ -1298,8 +1298,8 @@ fn indirect_candidates_match_by_signature_not_type_index() {
     let target = &report.functions[0];
     assert_eq!(target.index, 0);
     assert!(
-        target.indirect_candidates_from.contains(&(1, 0)),
-        "{target:?}"
+        target.indirect_candidates_from.contains(&(1, 1)),
+        "the reverse edge carries the caller's type index: {target:?}"
     );
     let dispatcher = &report.functions[1];
     assert_eq!(dispatcher.indirect_calls[0].2, [0], "{dispatcher:?}");
@@ -1333,4 +1333,99 @@ fn two_segments_at_one_address_do_not_double_a_reference() {
     assert_eq!(anchor.matches.len(), 2, "{anchor:?}");
     assert_eq!(anchor.references.len(), 1, "{anchor:?}");
     assert_eq!(anchor.references[0].address, 100);
+}
+
+#[test]
+fn a_duplicate_signature_dispatches_in_generated_code_and_agrees() {
+    // The dispatcher names type 1; the slot holds a function declared
+    // with the structurally identical type 0. The generated match must
+    // have an arm for it, and running both sides must agree.
+    let wasm = common::assemble(
+        "dup-signature-dispatch",
+        r#"(module
+            (type $a (func (param i32) (result i32)))
+            (type $b (func (param i32) (result i32)))
+            (func $target (type $a) local.get 0 i32.const 1 i32.add)
+            (func (export "dispatch") (param i32) (result i32)
+                local.get 0 i32.const 0 call_indirect (type $b))
+            (table 1 funcref)
+            (elem (i32.const 0) func $target))"#,
+    );
+    common::assert_agrees(
+        "dup-signature-dispatch",
+        &wasm,
+        &[common::call("dispatch", &[common::Arg::I32(41)])],
+    );
+}
+
+#[test]
+fn a_passive_match_past_the_copied_length_has_no_guest_address() {
+    // The module copies one byte of a two-byte passive segment to guest
+    // 100. The second byte is in the file but was never written to
+    // memory, so it must not acquire the address 101.
+    let wasm = common::assemble(
+        "passive-partial",
+        r#"(module
+            (memory (export "memory") 1)
+            (func (export "init")
+                i32.const 100 i32.const 0 i32.const 1 memory.init 0)
+            (data "AB")
+            (func (export "reader") (result i32) i32.const 101 i32.load8_u))"#,
+    );
+    let module = Module::parse(&wasm).expect("valid");
+    let analysis = analysis::analyse(&module);
+    let report = investigation::investigate(
+        &module,
+        &analysis,
+        &wasm,
+        &investigation::Request {
+            strings: vec!["B".to_string()],
+            ..Default::default()
+        },
+        &digest,
+    );
+    let anchor = &report.strings[0];
+    assert!(
+        anchor
+            .matches
+            .iter()
+            .all(|found| found.guest_address != Some(101)),
+        "past the copied length there is no guest address: {anchor:?}"
+    );
+    assert!(
+        anchor.references.is_empty(),
+        "and no pusher of 101 is a reference to a copy that never happened: {anchor:?}"
+    );
+}
+
+#[test]
+fn text_at_the_top_of_the_signed_range_does_not_overflow() {
+    // A two-byte string ending exactly at i32::MAX. Reading it walks
+    // the cursor across the sign boundary; a signed cursor panicked
+    // there in checked builds.
+    let wasm = common::assemble(
+        "text-overflow",
+        r#"(module
+            (memory (export "memory") 1)
+            (data (i32.const 2147483646) "A\00")
+            (func (export "f") (result i32) i32.const 2147483646 i32.load8_u))"#,
+    );
+    let module = Module::parse(&wasm).expect("valid");
+    let analysis = analysis::analyse(&module);
+    let report = investigation::investigate(
+        &module,
+        &analysis,
+        &wasm,
+        &investigation::Request {
+            addresses: vec![2147483646],
+            funcs: vec![0],
+            ..Default::default()
+        },
+        &digest,
+    );
+    assert_eq!(report.addresses[0].text.as_deref(), Some("A"));
+    assert_eq!(
+        report.functions[0].string_refs,
+        [(2147483646, "A".to_string())]
+    );
 }
