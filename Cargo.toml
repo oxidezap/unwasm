@@ -9,17 +9,16 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
-# The decompiler uses let-chains, stabilized in Rust 1.88.
-rust-version = "1.88"
+# The floor is the current stable toolchain, pinned end to end so the
+# compiler that builds the fixtures is the one named here.
+rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
 unwasm-core = { path = "crates/unwasm-core" }
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
 # The one parser used by decoding and static analysis.
-wasmparser = { version = "0.254", default-features = false, features = ["std", "validate"] }
+wasmparser = { version = "0.264", default-features = false, features = ["std", "validate"] }
 
 [workspace.lints.rust]
 # The decompiler and what it emits are plain safe Rust: linear memory is a

@@ -11,5 +11,4 @@ so a decompiler-only build never resolves its network or archive dependencies.
 
 Capture restoration is implemented by whatspec's commit-pinned `wa-store`.
 The task contains no WhatsApp host, VoIP recipe, HTTP client or archive parser.
-Its Rust 1.89 floor follows the current pure-Rust TLS provider; the decompiler
-crates retain their independent Rust 1.88 floor.
+Its Rust floor is the same pinned 1.100.1 toolchain as the decompiler crates.

@@ -1,0 +1,63 @@
+name: CLI
+
+# Builds the `unwasm` binary for Linux x86_64 and ARM64 and uploads it as a
+# versioned artifact with a SHA-256 checksum. This workflow publishes no
+# release. Run it by hand from the Actions tab, call it from another
+# workflow with `uses:`, or push a `v*` tag to stamp a versioned build.
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.1'
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+
+      - name: Build the CLI in release mode
+        run: cargo build --locked --release -p unwasm-cli --target ${{ matrix.target }}
+
+      - name: Package the binary with its checksum
+        run: |
+          version=$(grep -m1 '^version' crates/unwasm-cli/Cargo.toml | cut -d'"' -f2)
+          test -n "$version"
+          package="unwasm-${version}-${{ matrix.target }}"
+          mkdir -p "$package"
+          cp "target/${{ matrix.target }}/release/unwasm" "$package/unwasm"
+          tar -czf "${package}.tar.gz" "$package"
+          sha256sum "${package}.tar.gz" > "${package}.tar.gz.sha256"
+          cat "${package}.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unwasm-${{ matrix.target }}
+          path: |
+            unwasm-*.tar.gz
+            unwasm-*.tar.gz.sha256
+          if-no-files-found: error

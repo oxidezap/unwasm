@@ -2,16 +2,16 @@
 name = "unwasm-xtask"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.100.1"
 publish = false
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-wa-store = { git = "https://github.com/oxidezap/whatspec.git", rev = "10a66fdaab616c9ef6b3f5e6b197bdddfabc142a" }
-sha2 = "0.11"
-hex = "0.4"
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+wa-store = { git = "https://github.com/oxidezap/whatspec.git", rev = "bec2383d7dc0583b8eda21a78e1e71e58b5e3dc0" }
+sha2 = "0.11.3"
+hex = "0.4.3"
 
 [lints.rust]
 unsafe_code = "forbid"

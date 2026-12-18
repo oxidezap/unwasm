@@ -817,6 +817,11 @@ pub struct Options {
     /// behaviour — it is a name and a doc comment — but it is a level 2 name:
     /// the *method* has no name in the module, only a position.
     pub name_classes: bool,
+    /// An analysis the caller already computed, reused instead of running
+    /// [`crate::analysis::analyse`] again here. Reachability expansion in
+    /// the CLI needs the same analysis the emitter does, and analysing a
+    /// module twice was the whole cost of asking.
+    pub analysis: Option<std::sync::Arc<Analysis>>,
 }
 
 /// Which functions a catalogue names, by index.
@@ -865,13 +870,38 @@ pub fn recognised_functions(
     recognised
 }
 
+/// The functions `--stub-recognised` would leave out: the catalogue hits.
+///
+/// This is the generator's own decision in `function()`, stated as a set
+/// so a caller can count bodies honestly without searching the emitted
+/// text for stub lines, where a coincidence in a string comment would
+/// read as a stub. Level 2 changes nothing here: a function a vtable
+/// named enters the generator's name map only when no catalogue named it
+/// first, and exactly those are the ones its stub filter excludes, so
+/// the stubbed set is the catalogue hits either way.
+#[must_use]
+pub fn stubbed_by_catalogue(
+    module: &Module,
+    signatures: &Signatures,
+) -> std::collections::BTreeSet<u32> {
+    recognised_functions(module, signatures)
+        .keys()
+        .copied()
+        .collect()
+}
+
 /// Generates with [`Options`].
 ///
 /// # Errors
 ///
 /// As [`generate`].
 pub fn generate_options(module: &Module, options: &Options) -> Result<Vec<GeneratedFile>> {
-    let mut generator = Generator::new(module, options.layout);
+    let mut generator = match &options.analysis {
+        Some(analysis) => {
+            Generator::with_analysis(module, options.layout, std::sync::Arc::clone(analysis))
+        }
+        None => Generator::new(module, options.layout),
+    };
     generator.only = options.only.clone();
     generator.signatures = options.signatures.clone();
     generator.instrument = options.instrument_stores;
@@ -975,7 +1005,7 @@ pub fn generate_with_signatures(
 struct Generator<'a> {
     module: &'a Module,
     layout: Layout,
-    analysis: Analysis,
+    analysis: std::sync::Arc<Analysis>,
     out: String,
     parts: Vec<GeneratedFile>,
     /// Which functions to decompile, when only some were asked for.
@@ -1019,10 +1049,22 @@ struct Generator<'a> {
 
 impl<'a> Generator<'a> {
     fn new(module: &'a Module, layout: Layout) -> Self {
+        Self::with_analysis(
+            module,
+            layout,
+            std::sync::Arc::new(analysis::analyse(module)),
+        )
+    }
+
+    fn with_analysis(
+        module: &'a Module,
+        layout: Layout,
+        analysis: std::sync::Arc<Analysis>,
+    ) -> Self {
         Self {
             module,
             layout,
-            analysis: analysis::analyse(module),
+            analysis,
             out: String::new(),
             parts: Vec::new(),
             only: None,
@@ -1287,7 +1329,8 @@ impl<'a> Generator<'a> {
             self.out.push_str(&body);
         }
         let index = self.index_json();
-        Ok(vec![
+        let offsets = self.map_offsets.then(|| self.offsets_json());
+        let mut files = vec![
             GeneratedFile {
                 name: "mod.rs".to_string(),
                 contents: self.out,
@@ -1296,7 +1339,17 @@ impl<'a> Generator<'a> {
                 name: "names.json".to_string(),
                 contents: index,
             },
-        ])
+        ];
+        // A bare slice with its map: the lines are only the asked-for
+        // bodies, so the spans are only theirs, and a reader can check a
+        // line against the bytes that made it without the stubs in between.
+        if let Some(offsets) = offsets {
+            files.push(GeneratedFile {
+                name: "offsets.json".to_string(),
+                contents: offsets,
+            });
+        }
+        Ok(files)
     }
 
     fn run(mut self) -> Result<Vec<GeneratedFile>> {
@@ -2620,8 +2673,13 @@ impl<'a> Generator<'a> {
                 return_type(ty)
             );
             let import_count = self.module.func_imports.len() as u32;
+            // By signature, not by index: the type section can declare
+            // the same signature twice, and a call naming one index
+            // legitimately reaches a function declared with the other.
+            // Matching on the index left such a call trapping on a type
+            // mismatch the module never asked for.
             for (at, func) in self.module.funcs.iter().enumerate() {
-                if func.type_index != type_index {
+                if self.module.types.get(func.type_index as usize) != Some(ty) {
                     continue;
                 }
                 let index = import_count + at as u32;
@@ -2633,7 +2691,7 @@ impl<'a> Generator<'a> {
                 );
             }
             for (index, import) in self.module.func_imports.iter().enumerate() {
-                if import.type_index != type_index {
+                if self.module.types.get(import.type_index as usize) != Some(ty) {
                     continue;
                 }
                 let _ = writeln!(
@@ -3342,7 +3400,13 @@ impl<'a> Body<'a> {
             }
             if self.map_offsets && self.emitted_lines() > before {
                 if let (Some(start), Some((offset, length))) = (self.pending, span) {
-                    self.spans.push((before, start, offset + length - start));
+                    // One entry per line this operator emitted. Spilling
+                    // an operand writes a temporary line before the line
+                    // that consumes it, and a map with only the first of
+                    // them has no entry for the consuming line at all.
+                    for line in before..self.emitted_lines() {
+                        self.spans.push((line, start, offset + length - start));
+                    }
                 }
                 self.pending = None;
             }
@@ -4892,7 +4956,9 @@ mod tests {
             ..Module::default()
         };
         let mut generator = Generator::new(&module, Layout::Single);
-        generator.analysis.stack_pointer = Some(crate::analysis::StackPointer {
+        std::sync::Arc::get_mut(&mut generator.analysis)
+            .expect("the test holds the only reference")
+            .stack_pointer = Some(crate::analysis::StackPointer {
             global: 0,
             evidence: Evidence::Prologue { functions: 214 },
         });

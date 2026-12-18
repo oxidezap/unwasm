@@ -32,6 +32,8 @@ usage:
   unwasm constants <module.wasm> <value> [--data]
   unwasm patch     <module.wasm> <offset> <value> -o <patched.wasm>
   unwasm inspect   <module.wasm>
+  unwasm investigate <module.wasm> [--string <text>]... [--func <indices>]
+                    [--address <n>]... [--json] [-o <report.json>]
 
 Every command takes the module first and its flags after it, and every one
 answers `--help` on its own.
@@ -178,6 +180,7 @@ fn run(arguments: &[String]) -> Result<String, String> {
         Some("patch") => patch(&arguments[1..]),
         Some("constants") => constants(&arguments[1..]),
         Some("inspect") => inspect(&arguments[1..]),
+        Some("investigate") => investigate(&arguments[1..]),
         Some("-h" | "--help" | "help") | None => Ok(USAGE.to_string()),
         Some(other) => Err(format!("unknown command `{other}`\n\n{USAGE}")),
     }
@@ -276,9 +279,14 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
     if direct_only && reachable_from.is_empty() {
         return Err("--direct-only modifies --reachable-from".to_string());
     }
+    // One analysis for the expansion below and for the emitter after it.
+    // The emitter used to run its own, so a reachable-from decompile
+    // analysed the module twice and paid for the second one in full.
+    let shared_analysis = (!reachable_from.is_empty() || with_callees)
+        .then(|| std::sync::Arc::new(unwasm_core::analysis::analyse(&module)));
     if !reachable_from.is_empty() {
         let count = module.func_imports.len() + module.funcs.len();
-        let analysis = unwasm_core::analysis::analyse(&module);
+        let analysis = shared_analysis.as_ref().expect("computed above");
         for start in reachable_from {
             if start as usize >= count {
                 return Err(format!(
@@ -308,7 +316,7 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
         // One level, because that is the one you always want: reading a
         // function and needing the next is the same minute; needing the whole
         // transitive closure is the whole module again.
-        let analysis = unwasm_core::analysis::analyse(&module);
+        let analysis = shared_analysis.as_ref().expect("computed above");
         let import_count = module.func_imports.len() as u32;
         let callees: Vec<u32> = only
             .iter()
@@ -328,11 +336,12 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
                 .to_string(),
         );
     }
-    let stubbed = if stub_recognised {
-        codegen::recognised_functions(&module, catalogue.as_ref().expect("just checked")).len()
+    let stubbed_set = if stub_recognised {
+        codegen::stubbed_by_catalogue(&module, catalogue.as_ref().expect("just checked"))
     } else {
-        0
+        std::collections::BTreeSet::new()
     };
+    let stubbed = stubbed_set.len();
 
     // `--bare` is meaningless without a selection: it *is* the selection,
     // emitted alone, and without one it would print the whole module with the
@@ -343,11 +352,16 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
                 .to_string(),
         );
     }
-    if bare && map_offsets {
+    if spans && map_offsets {
         return Err(
-            "--offsets maps a file this does not write; drop --bare or --offsets".to_string(),
+            "--spans prints where bodies would go instead of writing the offsets              map; drop --offsets or --spans"
+                .to_string(),
         );
     }
+    // `--bare --offsets` is the trimming combination: only the asked-for
+    // bodies, plus the map from their lines back to the wasm bytes. It
+    // needs a destination for the map to sit beside, which the stdout
+    // path below refuses with its own message.
 
     // The spans of what would be written, so a slice of it can be cut exactly.
     // Grepping for the next `fn f<n>` is how a body gets truncated at the wrong
@@ -370,6 +384,7 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
                 promote_frames: level >= 1,
                 name_classes: level >= 2,
                 bare,
+                analysis: shared_analysis.clone(),
             },
         )
         .map_err(|error| error.to_string())?;
@@ -439,10 +454,14 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
             return Err("--split writes several files, so it needs -o <directory>".to_string());
         }
         if map_offsets {
-            return Err(
+            return Err(if bare {
+                "--bare --offsets writes offsets.json beside the Rust, so it needs \
+                 -o <file.rs> to put the map next to"
+                    .to_string()
+            } else {
                 "--offsets writes offsets.json beside the output, so it needs -o <directory>"
-                    .to_string(),
-            );
+                    .to_string()
+            });
         }
         if only.is_empty() && catalogue.is_none() && !instrument && level == 0 && !bare {
             return codegen::generate(&module).map_err(|error| error.to_string());
@@ -459,6 +478,7 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
                 promote_frames: level >= 1,
                 name_classes: level >= 2,
                 bare,
+                analysis: shared_analysis.clone(),
             },
         )
         .map_err(|error| error.to_string())?;
@@ -490,6 +510,7 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
             promote_frames: level >= 1,
             name_classes: level >= 2,
             bare,
+            analysis: shared_analysis.clone(),
         },
     )
     .map_err(|error| error.to_string())?;
@@ -516,19 +537,125 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
         _ => String::new(),
     };
 
+    // How much of the module the output actually carries. Under --only the
+    // lines are mostly stubs, and counting the module's functions as if
+    // they were all in the file is how a trimmed output gets reported as a
+    // full one.
+    let import_count = module.func_imports.len() as u32;
+    let selected = only
+        .iter()
+        .filter(|index| {
+            **index >= import_count && ((*index - import_count) as usize) < module.funcs.len()
+        })
+        .count();
+    // Stubs among the selection, from the generator's own decision set
+    // rather than from searching the emitted text, where a string comment
+    // quoting "function #n" would read as a stub that was never written.
+    let emitted_stubs = only
+        .iter()
+        .filter(|index| stubbed_set.contains(index))
+        .count();
+    let bodies = selected.saturating_sub(emitted_stubs);
+    let stubs = if bare {
+        emitted_stubs
+    } else if !only.is_empty() {
+        module.funcs.len() - bodies
+    } else {
+        emitted_stubs
+    };
+    let scope = if bare {
+        if stubs == 0 {
+            format!(
+                "{bodies} bodies of {} functions, no stubs",
+                module.funcs.len()
+            )
+        } else {
+            format!(
+                "{bodies} bodies and {stubs} stubs of {} functions",
+                module.funcs.len()
+            )
+        }
+    } else if !only.is_empty() {
+        format!(
+            "{bodies} bodies and {stubs} stubs of {} functions",
+            module.funcs.len()
+        )
+    } else {
+        format!("{} functions", module.funcs.len())
+    };
+
     // A single-file destination gets the Rust; the index needs a directory to
-    // live beside it.
+    // live beside it. The offsets map, when asked for, sits beside the file
+    // instead of being dropped with the rest of the generated files.
     if single_file {
+        // The offsets sidecar is new behaviour only for the bare slice
+        // combination. A plain single-file decompile keeps its old
+        // contract (the Rust file, nothing beside it), so an existing
+        // `offsets.json` there is neither overwritten nor an error that
+        // arrives after the Rust was already replaced.
+        let sidecar = (bare && map_offsets).then(|| {
+            let parent = Path::new(&destination)
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map_or_else(|| Path::new(".").to_path_buf(), Path::to_path_buf);
+            parent.join("offsets.json")
+        });
+        if let Some(at) = &sidecar {
+            let same = |a: &Path, b: &Path| {
+                let canon =
+                    |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                canon(a) == canon(b)
+            };
+            if same(Path::new(path), at) {
+                return Err(format!(
+                    "the offsets map would be written over the module itself ({})",
+                    at.display()
+                ));
+            }
+        }
         std::fs::write(&destination, &files[0].contents)
             .map_err(|error| format!("writing {destination}: {error}"))?;
+        let mut beside = String::new();
+        if let Some(at) = &sidecar {
+            let offsets = files
+                .iter()
+                .find(|file| file.name == "offsets.json")
+                .ok_or("the generator wrote no offsets map")?;
+            // The map names the file its lines are in. Written unchanged
+            // it would point at a `mod.rs` that was never written, beside
+            // a slice.rs that was.
+            let destination_name = Path::new(&destination).file_name().map_or_else(
+                || destination.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            let contents = offsets.contents.replace(
+                "\"file\": \"mod.rs\"",
+                &format!("\"file\": \"{}\"", json_escape(&destination_name)),
+            );
+            std::fs::write(at, &contents)
+                .map_err(|error| format!("writing {}: {error}", at.display()))?;
+            beside = format!(" plus {}", at.display());
+        }
         return Ok(format!(
-            "wrote {destination} ({} lines, {} functions)\n{stubbed}{note}",
-            files[0].contents.lines().count(),
-            module.funcs.len()
+            "wrote {destination} ({} lines, {scope}){beside}\n{stubbed}{note}",
+            files[0].contents.lines().count()
         ));
     }
 
     let directory = Path::new(&destination);
+    if map_offsets {
+        let sidecar = directory.join("offsets.json");
+        let same = {
+            let canon = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            canon(Path::new(path)) == canon(&sidecar)
+        };
+        if same {
+            return Err(format!(
+                "the offsets map would be written over the module itself ({})",
+                sidecar.display()
+            ));
+        }
+    }
     std::fs::create_dir_all(directory)
         .map_err(|error| format!("creating {destination}: {error}"))?;
     for file in &files {
@@ -536,11 +663,307 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
         std::fs::write(&at, &file.contents)
             .map_err(|error| format!("writing {}: {error}", at.display()))?;
     }
+    let rust_files = files
+        .iter()
+        .filter(|file| file.name.ends_with(".rs"))
+        .count();
+    let jsons: Vec<&str> = files
+        .iter()
+        .map(|file| file.name.as_str())
+        .filter(|name| name.ends_with(".json"))
+        .collect();
     Ok(format!(
-        "wrote {destination}/ ({} Rust files plus names.json, {lines} lines, {} functions)\n{stubbed}{note}",
-        files.len() - 1,
-        module.funcs.len()
+        "wrote {destination}/ ({rust_files} Rust files plus {}, {lines} lines, {scope})\n{stubbed}{note}",
+        jsons.join(", ")
     ))
+}
+
+/// `investigate`: anchors in, resolved functions out, in one analysis.
+///
+/// The probe this replaces was a throwaway program that parsed the module
+/// once per question and rebuilt whatever depended on the parser to do it.
+/// Here every anchor is answered from the same parse and the same
+/// analysis, and nothing is decompiled: the report names the functions,
+/// their signatures, slots, callers and body hashes, and the trimming
+/// step after it is an ordinary `--only … --bare` decompile.
+fn investigate(arguments: &[String]) -> Result<String, String> {
+    if wants_help_as_option(
+        arguments,
+        &["--string", "--func", "--address", "-o", "--output"],
+    ) {
+        return help_for("investigate");
+    }
+    let (path, rest_args) = positional(arguments, "investigate")?;
+    let mut request = unwasm_core::investigation::Request::default();
+    let mut json = false;
+    let mut destination = None;
+    let mut rest = rest_args.iter();
+    while let Some(argument) = rest.next() {
+        match argument.as_str() {
+            "--string" => request
+                .strings
+                .push(rest.next().ok_or("--string needs a text")?.clone()),
+            "--func" => {
+                let value = rest.next().ok_or("--func needs a function index")?;
+                for part in value.split(',').filter(|part| !part.is_empty()) {
+                    request.funcs.push(
+                        part.trim()
+                            .parse::<u32>()
+                            .map_err(|_| format!("--func takes indices, not `{part}`"))?,
+                    );
+                }
+            }
+            "--address" => {
+                let value = rest.next().ok_or("--address needs a number")?;
+                request.addresses.push(
+                    parse_guest_address(value)
+                        .ok_or_else(|| format!("--address takes a number, not `{value}`"))?,
+                );
+            }
+            "--json" => json = true,
+            "-o" | "--output" => {
+                destination = Some(rest.next().ok_or("-o needs a path")?.clone());
+            }
+            other => return Err(unexpected("investigate", other)),
+        }
+    }
+    if destination.is_some() && !json {
+        return Err("-o writes the JSON report, so it needs --json".to_string());
+    }
+    if request.strings.is_empty() && request.funcs.is_empty() && request.addresses.is_empty() {
+        return Err("investigate needs an anchor: --string, --func or --address".to_string());
+    }
+
+    let bytes = std::fs::read(path).map_err(|error| format!("reading {path}: {error}"))?;
+    let module = Module::parse(&bytes).map_err(|error| error.to_string())?;
+    let analysis = unwasm_core::analysis::analyse(&module);
+    let report = unwasm_core::investigation::investigate(
+        &module,
+        &analysis,
+        &bytes,
+        &request,
+        &|data: &[u8]| {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(data)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        },
+    );
+
+    if json {
+        let text = report.to_json();
+        return match destination {
+            Some(destination) => {
+                std::fs::write(&destination, &text)
+                    .map_err(|error| format!("writing {destination}: {error}"))?;
+                Ok(format!("wrote {destination}\n"))
+            }
+            None => Ok(text),
+        };
+    }
+
+    let mut out = format!(
+        "{} functions ({} imported), sha256 {}\nindices and offsets below are for this sha256 only\n",
+        report.module.functions, report.module.imports, report.module.sha256
+    );
+    for anchor in &report.strings {
+        if anchor.matches.is_empty() {
+            let _ = writeln!(
+                out,
+                "string {:?}: no match in the data segments",
+                anchor.value
+            );
+            continue;
+        }
+        for found in &anchor.matches {
+            // Only the sites that push this match's address. A string in
+            // two segments has pushers for each, and printing the combined
+            // list beside both matches attributes each one wrongly.
+            let mut ref_funcs: Vec<u32> = anchor
+                .references
+                .iter()
+                .filter(|reference| Some(reference.address) == found.guest_address)
+                .map(|reference| reference.func)
+                .collect();
+            ref_funcs.sort_unstable();
+            ref_funcs.dedup();
+            let refs: Vec<String> = ref_funcs.iter().map(|func| format!("f{func}")).collect();
+            let _ = write!(
+                out,
+                "string {:?}: segment {} file {}",
+                anchor.value, found.segment, found.file_offset
+            );
+            match found.guest_address {
+                Some(guest) => {
+                    let _ = write!(out, " guest {guest}");
+                    if !refs.is_empty() {
+                        let _ = write!(out, ", referenced by {}", refs.join(", "));
+                    }
+                }
+                None => {
+                    let _ = write!(out, ", no guest address (segment not placed)");
+                }
+            }
+            out.push('\n');
+        }
+    }
+    for anchor in &report.addresses {
+        match &anchor.located {
+            Some(located) => {
+                let _ = writeln!(
+                    out,
+                    "address {}: segment {} file {}",
+                    anchor.value, located.segment, located.file_offset
+                );
+            }
+            None => {
+                let _ = writeln!(out, "address {}: no segment covers it", anchor.value);
+            }
+        }
+    }
+    for anchor in &report.func_anchors {
+        if !anchor.found {
+            let _ = writeln!(
+                out,
+                "func {}: the module has no such function",
+                anchor.index
+            );
+        }
+    }
+    for function in &report.functions {
+        let mut line = format!("f{}", function.index);
+        if let Some(name) = &function.name {
+            line.push_str(&format!(" {}", brief_word(name)));
+            if function.name_source == "derived_message" {
+                line.push_str(" (name guessed from a message)");
+            } else if function.name_source == "derived_assert" {
+                line.push_str(" (name from an assert's __func__)");
+            }
+        }
+        if let Some(signature) = &function.signature {
+            line.push_str(&format!(" {signature}"));
+        }
+        if !function.table_slots.is_empty() {
+            line.push_str(&format!(" slots [{}]", join_numbers(&function.table_slots)));
+        }
+        let _ = writeln!(out, "{line}");
+        let _ = writeln!(
+            out,
+            "  called by [{}], calls [{}], {} call sites, body {}",
+            join_numbers(&function.callers),
+            join_numbers(&function.callees),
+            function.call_sites,
+            function
+                .body_sha256
+                .as_deref()
+                .map_or_else(|| "none".to_string(), |hash| hash.to_string()),
+        );
+        if !function.indirect_candidates_from.is_empty() {
+            let candidates: Vec<String> = function
+                .indirect_candidates_from
+                .iter()
+                .map(|(caller, _)| caller.to_string())
+                .collect();
+            let _ = writeln!(
+                out,
+                "  could be reached through the table from {} (candidates, not callers)",
+                candidates.join(", ")
+            );
+        }
+    }
+    // Only defined functions have a body to read. An import stays in the
+    // report above, but suggesting it for `--only` would write a
+    // diagnostic where a body was promised.
+    let defined: Vec<&unwasm_core::investigation::FunctionFact> = report
+        .functions
+        .iter()
+        .filter(|function| function.import.is_none() && function.body_sha256.is_some())
+        .collect();
+    if !defined.is_empty() {
+        let ids: Vec<String> = defined
+            .iter()
+            .map(|function| function.index.to_string())
+            .collect();
+        let _ = writeln!(
+            out,
+            "\nread them: unwasm decompile {} --only {} --bare --offsets -o slice.rs",
+            shell_quote(path),
+            ids.join(",")
+        );
+    }
+    for limit in &report.limits {
+        let _ = writeln!(out, "limit: {limit}");
+    }
+    Ok(out)
+}
+
+/// A path quoted for copying into a shell command. Anything outside a
+/// plain set of safe characters gets single quotes, with embedded single
+/// quotes escaped the POSIX way, so the suggested command stays one
+/// command for a filename like `my module.wasm`.
+fn shell_quote(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "_@%+=:,./-".contains(ch));
+    if plain {
+        return path.to_string();
+    }
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+/// A string escaped for JSON. Filenames are user input here: a quote or
+/// a backslash in one would break the document or change what a reader
+/// sees, so the destination name goes through the same escaping the
+/// report writer uses.
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+/// A guest address as written on the command line: signed decimal, or
+/// hex over the whole wasm32 range (`0x80000000` is `-2147483648` here,
+/// the same guest address the `data` command accepts).
+fn parse_guest_address(value: &str) -> Option<i32> {
+    let value = value.trim();
+    if let Some(hex) = value.strip_prefix("0x") {
+        u32::from_str_radix(hex, 16).ok().map(|bits| bits as i32)
+    } else {
+        let signed = value.parse::<i64>().ok()?;
+        (i64::from(i32::MIN)..=i64::from(u32::MAX))
+            .contains(&signed)
+            .then_some(signed as i32)
+    }
+}
+
+/// One brief line's worth of module-controlled text. Names come from
+/// the module (exports, derived strings), and a name carrying a newline
+/// or a terminal escape would forge lines in a report meant to be read
+/// as evidence, so control characters are shown as `?`.
+fn brief_word(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .collect()
+}
+
+fn join_numbers(values: &[u32]) -> String {
+    values
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn host(arguments: &[String]) -> Result<String, String> {
@@ -1453,7 +1876,8 @@ fn dump(image: &unwasm_core::analysis::DataImage<'_>, address: i32, length: usiz
     let _ = writeln!(
         out,
         "At {} into the segment; the byte is at file offset {} — that is what `bytes` and `patch` take.",
-        located.offset, located.file_offset
+        located.source_offset + located.offset,
+        located.file_offset
     );
 
     // What is actually readable: the read stops where the segment does rather
@@ -1958,6 +2382,29 @@ fn stores(arguments: &[String]) -> Result<String, String> {
     })
 }
 
+/// Whether the arguments ask for help in an option position.
+///
+/// A token consumed as an option's value is data, not a request for
+/// help: `--string '--help'` searches for that text. Only a help token
+/// that no preceding option consumes counts.
+fn wants_help_as_option(arguments: &[String], taking_values: &[&str]) -> bool {
+    let mut consumes_next = false;
+    for argument in arguments {
+        if consumes_next {
+            consumes_next = false;
+            continue;
+        }
+        if taking_values.contains(&argument.as_str()) {
+            consumes_next = true;
+            continue;
+        }
+        if argument == "-h" || argument == "--help" {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether the arguments ask for help rather than for work.
 ///
 /// Checked before anything is parsed, because `unwasm decompile --help` used to
@@ -2056,7 +2503,9 @@ usage: unwasm decompile <module.wasm> [-o <out>] [--level <n>] [--split <n>]
   --signatures <file>  name library code using a catalogue from `signatures`
   --stub-recognised  with --signatures: leave recognised bodies out
   --instrument-stores  route every memory write through the watchpoint runtime
-  --offsets      also write offsets.json: which wasm bytes made each line
+  --offsets      also write offsets.json: which wasm bytes made each line.
+                 With --bare and -o <file.rs> the map sits beside the slice
+                 and covers only the bodies written.
 
 A directory output also gets `names.json`: every function's index, name, file,
 line and table slots.",
@@ -2197,6 +2646,26 @@ usage: unwasm patch <module.wasm> <offset> <value> -o <patched.wasm>
 
 Rewrites the `i32.const` at a file offset, keeping the encoding the same length
 so nothing else in the module moves.",
+    ),
+    (
+        "investigate",
+        "\
+usage: unwasm investigate <module.wasm> [--string <text>]... [--func <indices>]
+                         [--address <n>]... [--json] [-o <report.json>]
+
+Answers several anchors from one parse instead of one probe per question:
+where a string sits in the data, which functions push its address, and for
+each function resolved by index or by reference its signature, table slots,
+direct callers and callees, frame, body slice and body SHA-256. Indirect
+reach is listed as candidates, never as callers, and a name guessed from a
+log message says so. Nothing is decompiled, so there is no full output to
+trim afterwards.
+
+The brief form prints one screen. `--json` prints the versioned report
+(schema `unwasm-investigation/1`), deterministic and with no path in it,
+for an agent or a script to consume. Read the resolved functions with
+`unwasm decompile <module.wasm> --only <indices> --bare --offsets -o slice.rs`
+writes only those bodies plus `offsets.json` beside them.",
     ),
     (
         "inspect",

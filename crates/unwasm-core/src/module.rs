@@ -572,7 +572,7 @@ impl Module {
                         // wasmparser gives the record's range; the bytes are
                         // its tail, after the kind and the length.
                         let file_offset =
-                            u32::try_from(data.range.end - data.data.len()).unwrap_or(0);
+                            u32::try_from(data.range.end - data.data.len() as u64).unwrap_or(0);
                         module.datas.push(DataSegment {
                             offset,
                             bytes: data.data.to_vec(),
@@ -1035,7 +1035,7 @@ fn lower_atomic(operator: &wasmparser::Operator<'_>, location: &str) -> Result<O
         // Nothing a single thread can observe is ordered by a fence, and a
         // decompilation that dropped it silently would still be wrong: it is
         // kept in the IR and emitted as a comment.
-        W::AtomicFence => return Ok(Some(Op::AtomicFence)),
+        W::AtomicFence { .. } => return Ok(Some(Op::AtomicFence)),
         _ => return Ok(None),
     };
 
@@ -1072,7 +1072,7 @@ fn store(kind: StoreKind, memarg: &wasmparser::MemArg, location: &str) -> Result
 }
 
 fn check_memory_index(memarg: &wasmparser::MemArg, location: &str) -> Result<()> {
-    if memarg.memory != 0 {
+    if memarg.target != wasmparser::MemArgTarget::Memory(0) {
         return Err(Error::unsupported(
             "access to a memory other than 0",
             location.to_string(),
@@ -1086,7 +1086,7 @@ fn check_memory_index(memarg: &wasmparser::MemArg, location: &str) -> Result<()>
 /// A malformed name section is not a reason to refuse a module: names are a
 /// convenience, and every shipped module has none at all. What it must not do
 /// is invent one, so a subsection that fails to parse contributes nothing.
-fn read_names(data: &[u8], offset: usize, module: &mut Module) {
+fn read_names(data: &[u8], offset: u64, module: &mut Module) {
     let reader = wasmparser::NameSectionReader::new(wasmparser::BinaryReader::new(data, offset));
     for subsection in reader {
         let into = match subsection {

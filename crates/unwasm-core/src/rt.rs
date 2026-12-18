@@ -252,7 +252,6 @@ impl Memory {
     // Bundling them into a struct would put a literal at every call site in a
     // two-million-line file to satisfy a count.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn atomic_rmw_at(
         &mut self,
         site: u32,
