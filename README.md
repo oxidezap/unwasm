@@ -738,7 +738,37 @@ $ unwasm decompile module.wasm -o out/ --only 10532,12114
 $ unwasm decompile module.wasm -o out/ --reachable-from 10425 --direct-only
 $ unwasm signatures reference.wasm -o libc.sigs   # a catalogue, from a build with names
 $ unwasm decompile module.wasm --signatures libc.sigs
+$ unwasm investigate module.wasm --string "parse failed" --func 10532 --json
 ```
+
+`investigate` answers several anchors from one parse. A string is looked up
+in the data segments, and every function that pushes its guest address is
+resolved with it. An index resolves directly. Each resolved function comes
+with its signature, table slots, direct callers and callees, call sites,
+frame, structure counts, body slice and body SHA-256, plus the module
+SHA-256. A name guessed from a log message is marked as derived, and
+functions an indirect call could reach are listed as candidates, not
+callers. The brief form prints one screen and ends with the trimming step.
+The JSON form is schema `unwasm-investigation/1`, deterministic, and holds
+no path.
+
+```console
+$ unwasm investigate module.wasm --string "parse failed" --func 10532
+string "parse failed": segment 4 file 812340 guest 1048576, referenced by f10532
+f10532 (i32) -> (i32) slots [4173]
+  called by [10425], calls [4174], 2 call sites, body <body sha256>
+read them: unwasm decompile module.wasm --only 4174,10425,10532 --bare
+```
+
+To check a claim in the report against the bytes, take the body offset and
+length from it and read that range with `unwasm bytes`, or hash it and
+compare with the reported SHA-256. To read the functions, decompile only
+them with `--bare`, as above. Nothing else in the module is emitted, so no
+full output has to be trimmed afterwards.
+
+Prebuilt binaries for Linux x86_64 and ARM64 are built by the `CLI`
+workflow as versioned artifacts with a SHA-256 checksum file beside each
+tarball. The workflow publishes no release.
 
 Every command takes the module first and its flags after it, and every one
 answers `--help` on its own.
