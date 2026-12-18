@@ -2677,6 +2677,10 @@ pub struct PlacedSegment {
     pub active: bool,
     /// Where its first byte sits in the wasm file.
     pub file_offset: u32,
+    /// Offset of its first placed byte inside the original segment.
+    /// Zero for an active segment; for a passive one placed by
+    /// `memory.init`, the copy source offset.
+    pub source_offset: u32,
 }
 
 /// One placed data segment.
@@ -2686,6 +2690,8 @@ struct Placed<'a> {
     bytes: &'a [u8],
     active: bool,
     file_offset: u32,
+    source_offset: u32,
+    segment_base: u32,
 }
 
 /// The data segments as one addressable image.
@@ -2713,33 +2719,41 @@ impl<'a> DataImage<'a> {
             // bytes before its source offset and past its length were
             // never written to memory, so they have no guest address
             // however readable they are in the file.
-            let (base, active, bytes, file_offset) = match segment.offset {
-                Some(ConstExpr::I32(base)) => (
-                    base as u32,
-                    true,
-                    segment.bytes.as_slice(),
-                    segment.file_offset,
-                ),
-                Some(_) => continue,
-                None => match placements.get(&(index as u32)) {
-                    Some(placement) => {
-                        let start = placement.offset as usize;
-                        let end = start
-                            .saturating_add(placement.length as usize)
-                            .min(segment.bytes.len());
-                        let Some(slice) = segment.bytes.get(start..end) else {
-                            continue;
-                        };
-                        (
-                            placement.address as u32,
-                            false,
-                            slice,
-                            segment.file_offset + placement.offset,
-                        )
-                    }
-                    None => continue,
-                },
-            };
+            let (base, active, bytes, file_offset, source_offset, segment_base) =
+                match segment.offset {
+                    Some(ConstExpr::I32(base)) => (
+                        base as u32,
+                        true,
+                        segment.bytes.as_slice(),
+                        segment.file_offset,
+                        0,
+                        base as u32,
+                    ),
+                    Some(_) => continue,
+                    None => match placements.get(&(index as u32)) {
+                        Some(placement) => {
+                            let start = placement.offset as usize;
+                            let end = start
+                                .saturating_add(placement.length as usize)
+                                .min(segment.bytes.len());
+                            let Some(slice) = segment.bytes.get(start..end) else {
+                                continue;
+                            };
+                            (
+                                placement.address as u32,
+                                false,
+                                slice,
+                                segment.file_offset + placement.offset,
+                                placement.offset,
+                                match (placement.address as u32).checked_sub(placement.offset) {
+                                    Some(base) => base,
+                                    None => continue,
+                                },
+                            )
+                        }
+                        None => continue,
+                    },
+                };
             if !bytes.is_empty() {
                 segments.push(Placed {
                     index: index as u32,
@@ -2747,6 +2761,8 @@ impl<'a> DataImage<'a> {
                     bytes,
                     active,
                     file_offset,
+                    source_offset,
+                    segment_base,
                 });
             }
         }
@@ -2774,21 +2790,23 @@ impl<'a> DataImage<'a> {
 
     /// Which segment covers an address, if one does.
     ///
-    /// Linear rather than binary: segments can overlap and can share a base, and
-    /// the first covering one is the answer a reader wants rather than the last
-    /// one whose base sorts below the address.
+    /// Segments are written in module order at instantiation, so where
+    /// they overlap the last writer's bytes are the ones in memory. The
+    /// covering segment with the highest index is therefore the answer,
+    /// here and in `bytes`, rather than the first one sorted by address.
     #[must_use]
     pub fn locate(&self, address: i32) -> Option<Located> {
         let address = address as u32;
         self.segments
             .iter()
-            .find(|placed| {
+            .filter(|placed| {
                 address >= placed.base && address - placed.base < placed.bytes.len() as u32
             })
+            .max_by_key(|placed| placed.index)
             .map(|placed| Located {
                 segment: placed.index,
-                base: placed.base,
-                offset: address - placed.base,
+                base: placed.segment_base,
+                offset: placed.source_offset + (address - placed.base),
                 length: placed.bytes.len() as u32,
                 active: placed.active,
                 file_offset: placed.file_offset + (address - placed.base),
@@ -2805,8 +2823,8 @@ impl<'a> DataImage<'a> {
             .max_by_key(|placed| placed.base)
             .map(|placed| Located {
                 segment: placed.index,
-                base: placed.base,
-                offset: address - placed.base,
+                base: placed.segment_base,
+                offset: placed.source_offset + (address - placed.base),
                 length: placed.bytes.len() as u32,
                 active: placed.active,
                 file_offset: placed.file_offset + (address - placed.base),
@@ -2821,15 +2839,24 @@ impl<'a> DataImage<'a> {
     #[must_use]
     pub fn bytes(&self, address: i32, length: usize) -> Option<&'a [u8]> {
         let address = address as u32;
-        // The first segment covering the whole range, which is the same
-        // segment `locate` names for its first byte. Taking the last
-        // segment whose base is at or below the address paired one
-        // segment's file offset with another segment's bytes wherever
-        // segments overlapped.
-        self.segments.iter().find_map(|placed| {
-            let within = address.checked_sub(placed.base)? as usize;
-            placed.bytes.get(within..within.checked_add(length)?)
-        })
+        // The segment whose bytes are in memory there: when segments
+        // overlap, the last one written at instantiation, which is the
+        // highest segment index among those covering the whole range.
+        // `locate` chooses by the same rule for its first byte.
+        self.segments
+            .iter()
+            .filter(|placed| {
+                address.checked_sub(placed.base).is_some_and(|within| {
+                    (within as usize)
+                        .checked_add(length)
+                        .is_some_and(|end| end <= placed.bytes.len())
+                })
+            })
+            .max_by_key(|placed| placed.index)
+            .and_then(|placed| {
+                let within = (address - placed.base) as usize;
+                placed.bytes.get(within..within + length)
+            })
     }
 
     /// The 32-bit little-endian word at an address.
@@ -2859,8 +2886,8 @@ impl<'a> DataImage<'a> {
                 if window == wanted {
                     found.push(Located {
                         segment: placed.index,
-                        base: placed.base,
-                        offset: offset as u32,
+                        base: placed.segment_base,
+                        offset: placed.source_offset + offset as u32,
                         length: placed.bytes.len() as u32,
                         active: placed.active,
                         file_offset: placed.file_offset + offset as u32,
@@ -2890,8 +2917,8 @@ impl<'a> DataImage<'a> {
                 if window == needle {
                     found.push(Located {
                         segment: placed.index,
-                        base: placed.base,
-                        offset: offset as u32,
+                        base: placed.segment_base,
+                        offset: placed.source_offset + offset as u32,
                         length: placed.bytes.len() as u32,
                         active: placed.active,
                         file_offset: placed.file_offset + offset as u32,
@@ -2909,10 +2936,11 @@ impl<'a> DataImage<'a> {
             .iter()
             .map(|placed| PlacedSegment {
                 segment: placed.index,
-                base: placed.base,
+                base: placed.segment_base,
                 length: placed.bytes.len() as u32,
                 active: placed.active,
                 file_offset: placed.file_offset,
+                source_offset: placed.source_offset,
             })
             .collect()
     }

@@ -1429,3 +1429,68 @@ fn text_at_the_top_of_the_signed_range_does_not_overflow() {
         [(2147483646, "A".to_string())]
     );
 }
+
+#[test]
+fn overlapping_segments_read_the_last_writer_bytes() {
+    // Segment 1 is written after segment 0 and overwrites it from
+    // guest 102. A read at 102 sees segment 1, and locate says so.
+    let wasm = common::assemble(
+        "overlap-write-order",
+        r#"(module
+            (memory (export "memory") 1)
+            (data (i32.const 100) "old!\00")
+            (data (i32.const 102) "new\00")
+            (func (export "f") (result i32) i32.const 102 i32.load8_u))"#,
+    );
+    let module = Module::parse(&wasm).expect("valid");
+    let analysis = analysis::analyse(&module);
+    let report = investigation::investigate(
+        &module,
+        &analysis,
+        &wasm,
+        &investigation::Request {
+            addresses: vec![102],
+            ..Default::default()
+        },
+        &digest,
+    );
+    let anchor = &report.addresses[0];
+    assert_eq!(anchor.located.expect("covered").segment, 1);
+    assert_eq!(anchor.text.as_deref(), Some("new"));
+}
+
+#[test]
+fn a_copied_match_reports_its_offset_in_the_original_segment() {
+    // `memory.init` copies from source offset 5. The match sits at
+    // guest 100 and at offset 5 in the segment as written in the file.
+    let wasm = common::assemble(
+        "copied-offset",
+        r#"(module
+            (memory (export "memory") 1)
+            (func (export "init")
+                i32.const 100 i32.const 5 i32.const 6 memory.init 0)
+            (data "01234needle")
+            (func (export "reader") (result i32) i32.const 100 i32.load8_u))"#,
+    );
+    let module = Module::parse(&wasm).expect("valid");
+    let analysis = analysis::analyse(&module);
+    let report = investigation::investigate(
+        &module,
+        &analysis,
+        &wasm,
+        &investigation::Request {
+            strings: vec!["needle".to_string()],
+            ..Default::default()
+        },
+        &digest,
+    );
+    let anchor = &report.strings[0];
+    assert_eq!(anchor.matches.len(), 1, "{anchor:?}");
+    assert_eq!(anchor.matches[0].guest_address, Some(100));
+    assert_eq!(anchor.matches[0].segment_offset, 5, "{anchor:?}");
+    let bytes = &wasm[anchor.matches[0].file_offset as usize..];
+    assert!(
+        bytes.starts_with(b"needle"),
+        "file offset lands on the match"
+    );
+}

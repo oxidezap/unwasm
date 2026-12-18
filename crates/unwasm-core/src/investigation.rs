@@ -368,17 +368,32 @@ fn find_string(module: &Module, image: &DataImage<'_>, needle: &[u8]) -> Vec<Str
             active: located.active,
         });
     }
-    let placed: std::collections::BTreeSet<u32> = image
+    // The rest of each original segment. A placed passive segment was
+    // copied only in part, so matches outside the copied range are
+    // still in the file and still reported, by file offset with no
+    // guest address. Matches inside the copied range were reported
+    // above with their address, and are not repeated here.
+    let copied: std::collections::BTreeMap<u32, (u32, u32)> = image
         .placed_segments()
         .iter()
-        .map(|placed| placed.segment)
+        .map(|placed| {
+            (
+                placed.segment,
+                (placed.source_offset, placed.source_offset + placed.length),
+            )
+        })
         .collect();
     for (index, segment) in module.datas.iter().enumerate() {
-        if placed.contains(&(index as u32)) || segment.bytes.len() < needle.len() {
+        if segment.bytes.len() < needle.len() {
             continue;
         }
+        let inside = |at: usize| {
+            copied
+                .get(&(index as u32))
+                .is_some_and(|(lo, hi)| at as u32 >= *lo && at as u32 + needle.len() as u32 <= *hi)
+        };
         for (at, window) in segment.bytes.windows(needle.len()).enumerate() {
-            if window == needle {
+            if window == needle && !inside(at) {
                 out.push(StringMatch {
                     guest_address: None,
                     segment: index as u32,
