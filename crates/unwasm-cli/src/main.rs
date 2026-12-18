@@ -616,7 +616,19 @@ fn investigate(arguments: &[String]) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|error| format!("reading {path}: {error}"))?;
     let module = Module::parse(&bytes).map_err(|error| error.to_string())?;
     let analysis = unwasm_core::analysis::analyse(&module);
-    let report = unwasm_core::investigation::investigate(&module, &analysis, &bytes, &request);
+    let report = unwasm_core::investigation::investigate(
+        &module,
+        &analysis,
+        &bytes,
+        &request,
+        &|data: &[u8]| {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(data)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        },
+    );
 
     if json {
         let text = report.to_json();

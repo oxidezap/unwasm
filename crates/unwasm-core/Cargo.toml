@@ -12,5 +12,10 @@ publish.workspace = true
 # would spend the iteration budget on bytes we already know how to read.
 wasmparser.workspace = true
 
+# Tests only: the independent SHA-256 the investigation hash checks are
+# verified against. Not a runtime dependency; consumers see one dependency.
+[dev-dependencies]
+sha2 = "0.11.3"
+
 [lints]
 workspace = true

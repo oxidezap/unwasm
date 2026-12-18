@@ -12,6 +12,10 @@ path = "src/main.rs"
 
 [dependencies]
 unwasm-core.workspace = true
+# The maintained RustCrypto SHA-256, used for the investigation report's
+# module and body hashes. Kept out of unwasm-core, which holds to one
+# dependency; the CLI is the only binary that writes reports.
+sha2 = "0.11.3"
 
 [lints]
 workspace = true

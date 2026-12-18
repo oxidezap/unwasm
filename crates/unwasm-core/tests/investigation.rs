@@ -8,7 +8,17 @@
 
 mod common;
 
+use sha2::Digest as _;
 use unwasm_core::{Module, analysis, codegen, investigation};
+
+/// The maintained RustCrypto digest, passed into the investigation the
+/// same way the CLI passes it.
+fn digest(bytes: &[u8]) -> String {
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
 
 /// Deliberately without `$names`: those become a name section, and the point
 /// here is a module that has none — which is every shipped one.
@@ -851,6 +861,7 @@ fn one_investigation_answers_strings_and_indices_together() {
             addresses: vec![200],
             funcs: vec![3],
         },
+        &digest,
     );
 
     // The string anchor: exact guest address, segment, and the function
@@ -896,9 +907,9 @@ fn one_investigation_answers_strings_and_indices_together() {
     let length = first.body_length.expect("a body") as usize;
     assert_eq!(
         first.body_sha256.as_deref(),
-        Some(investigation::sha256_hex(&wasm[start..start + length]).as_str())
+        Some(digest(&wasm[start..start + length]).as_str())
     );
-    assert_eq!(report.module.sha256, investigation::sha256_hex(&wasm));
+    assert_eq!(report.module.sha256, digest(&wasm));
     assert_eq!(
         report.module.functions,
         (module.func_imports.len() + module.funcs.len()) as u32
@@ -918,6 +929,7 @@ fn indirect_reach_is_a_candidate_not_a_caller() {
             funcs: vec![4],
             ..Default::default()
         },
+        &digest,
     );
     let fact = &report.functions[0];
     assert_eq!(fact.index, 4);
@@ -955,6 +967,7 @@ fn a_string_in_two_segments_is_reported_twice_not_guessed_once() {
             strings: vec!["shared needle here".to_string()],
             ..Default::default()
         },
+        &digest,
     );
     let anchor = &report.strings[0];
     assert_eq!(anchor.matches.len(), 2, "{anchor:?}");
@@ -983,6 +996,7 @@ fn a_string_in_an_unplaced_passive_segment_has_no_guest_address() {
             strings: vec!["passive needle text".to_string()],
             ..Default::default()
         },
+        &digest,
     );
     let anchor = &report.strings[0];
     assert_eq!(anchor.matches.len(), 1, "{anchor:?}");
@@ -1011,6 +1025,7 @@ fn absent_anchors_say_so_rather_than_guessing() {
             addresses: vec![999_999],
             funcs: vec![999],
         },
+        &digest,
     );
     assert!(report.strings[0].matches.is_empty());
     assert!(report.strings[0].references.is_empty());
@@ -1030,8 +1045,8 @@ fn the_investigation_json_is_versioned_deterministic_and_path_free() {
         addresses: vec![100],
         funcs: vec![2],
     };
-    let first = investigation::investigate(&module, &analysis, &wasm, &request).to_json();
-    let second = investigation::investigate(&module, &analysis, &wasm, &request).to_json();
+    let first = investigation::investigate(&module, &analysis, &wasm, &request, &digest).to_json();
+    let second = investigation::investigate(&module, &analysis, &wasm, &request, &digest).to_json();
     assert_eq!(first, second, "same module, same anchors, same bytes");
     assert!(
         first.starts_with("{\n  \"schema\": \"unwasm-investigation/1\""),
@@ -1056,5 +1071,64 @@ fn level_zero_output_is_unchanged_by_the_investigation_surface() {
             common::call("second", &[common::Arg::I32(21)]),
             common::call("first", &[common::Arg::I32(21)]),
         ],
+    );
+}
+
+#[test]
+fn the_hash_the_report_carries_is_s256_of_the_module_and_the_body() {
+    // Known vectors for the digest the tests (and the CLI) supply,
+    // including multi-block inputs. These pin the supplied implementation,
+    // so a wrong constant in it cannot hide behind a self-consistent run.
+    assert_eq!(
+        digest(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        digest(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    for (length, wanted) in [
+        (
+            55,
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318",
+        ),
+        (
+            64,
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+        ),
+        (
+            192,
+            "7cee24628d290c16183532716cc5a8a889bc951b4b0a1507c32b8e29cee01052",
+        ),
+        (
+            1000,
+            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3",
+        ),
+    ] {
+        assert_eq!(digest(&vec![b'a'; length]), wanted, "{length} bytes");
+    }
+
+    // And the report's module and body hashes are that digest over the
+    // module bytes and over the body slice it names.
+    let wasm = common::assemble("investigate-hash", SAMPLE);
+    let module = Module::parse(&wasm).expect("valid");
+    let analysis = analysis::analyse(&module);
+    let report = investigation::investigate(
+        &module,
+        &analysis,
+        &wasm,
+        &investigation::Request {
+            funcs: vec![2],
+            ..Default::default()
+        },
+        &digest,
+    );
+    assert_eq!(report.module.sha256, digest(&wasm));
+    let fact = &report.functions[0];
+    let start = fact.body_file_offset.expect("a body") as usize;
+    let length = fact.body_length.expect("a body") as usize;
+    assert_eq!(
+        fact.body_sha256.as_deref(),
+        Some(digest(&wasm[start..start + length]).as_str())
     );
 }
