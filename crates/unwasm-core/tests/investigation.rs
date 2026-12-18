@@ -1237,3 +1237,70 @@ fn the_same_index_in_a_different_build_has_a_different_hash() {
         first.limits
     );
 }
+
+#[test]
+fn indirect_candidates_match_by_signature_not_type_index() {
+    use unwasm_core::module::{ElemSegment, Func, FuncType, Op, ValType};
+    // The type section declares the same signature twice. The table holds
+    // a function declared with the first index; the dispatcher calls
+    // indirectly with the second. By index they never meet. By signature
+    // the call can reach it, and the candidate list must say so.
+    let signature = || FuncType {
+        params: vec![ValType::I32],
+        results: vec![ValType::I32],
+    };
+    let func = |type_index, body: Vec<Op>| Func {
+        type_index,
+        locals: vec![],
+        offsets: body
+            .iter()
+            .enumerate()
+            .map(|(at, _)| (10 + at as u32 * 3, 3))
+            .collect(),
+        body,
+    };
+    let module = Module {
+        types: vec![signature(), signature()],
+        funcs: vec![
+            func(0, vec![Op::LocalGet(0)]),
+            func(
+                1,
+                vec![
+                    Op::LocalGet(0),
+                    Op::I32Const(0),
+                    Op::CallIndirect { type_index: 1 },
+                ],
+            ),
+        ],
+        elems: vec![ElemSegment {
+            offset: Some(unwasm_core::module::ConstExpr::I32(0)),
+            funcs: vec![0],
+        }],
+        ..Default::default()
+    };
+    let analysis = analysis::analyse(&module);
+    assert!(
+        analysis.reachable_from(&module, 1).contains(&0),
+        "reachable through the table by signature"
+    );
+
+    let bytes = vec![0u8; 100];
+    let report = investigation::investigate(
+        &module,
+        &analysis,
+        &bytes,
+        &investigation::Request {
+            funcs: vec![0, 1],
+            ..Default::default()
+        },
+        &digest,
+    );
+    let target = &report.functions[0];
+    assert_eq!(target.index, 0);
+    assert!(
+        target.indirect_candidates_from.contains(&(1, 0)),
+        "{target:?}"
+    );
+    let dispatcher = &report.functions[1];
+    assert_eq!(dispatcher.indirect_calls[0].2, [0], "{dispatcher:?}");
+}

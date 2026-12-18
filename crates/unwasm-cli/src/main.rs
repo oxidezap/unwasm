@@ -283,7 +283,7 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
     // The emitter used to run its own, so a reachable-from decompile
     // analysed the module twice and paid for the second one in full.
     let shared_analysis = (!reachable_from.is_empty() || with_callees)
-        .then(|| unwasm_core::analysis::analyse(&module));
+        .then(|| std::sync::Arc::new(unwasm_core::analysis::analyse(&module)));
     if !reachable_from.is_empty() {
         let count = module.func_imports.len() + module.funcs.len();
         let analysis = shared_analysis.as_ref().expect("computed above");
@@ -698,15 +698,19 @@ fn investigate(arguments: &[String]) -> Result<String, String> {
             );
             continue;
         }
-        let mut ref_funcs: Vec<u32> = anchor
-            .references
-            .iter()
-            .map(|reference| reference.func)
-            .collect();
-        ref_funcs.sort_unstable();
-        ref_funcs.dedup();
-        let refs: Vec<String> = ref_funcs.iter().map(|func| format!("f{func}")).collect();
         for found in &anchor.matches {
+            // Only the sites that push this match's address. A string in
+            // two segments has pushers for each, and printing the combined
+            // list beside both matches attributes each one wrongly.
+            let mut ref_funcs: Vec<u32> = anchor
+                .references
+                .iter()
+                .filter(|reference| Some(reference.address) == found.guest_address)
+                .map(|reference| reference.func)
+                .collect();
+            ref_funcs.sort_unstable();
+            ref_funcs.dedup();
+            let refs: Vec<String> = ref_funcs.iter().map(|func| format!("f{func}")).collect();
             let _ = write!(
                 out,
                 "string {:?}: segment {} file {}",
@@ -796,7 +800,8 @@ fn investigate(arguments: &[String]) -> Result<String, String> {
             .collect();
         let _ = writeln!(
             out,
-            "\nread them: unwasm decompile {path} --only {} --bare --offsets -o slice.rs",
+            "\nread them: unwasm decompile {} --only {} --bare --offsets -o slice.rs",
+            shell_quote(path),
             ids.join(",")
         );
     }
@@ -804,6 +809,21 @@ fn investigate(arguments: &[String]) -> Result<String, String> {
         let _ = writeln!(out, "limit: {limit}");
     }
     Ok(out)
+}
+
+/// A path quoted for copying into a shell command. Anything outside a
+/// plain set of safe characters gets single quotes, with embedded single
+/// quotes escaped the POSIX way, so the suggested command stays one
+/// command for a filename like `my module.wasm`.
+fn shell_quote(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "_@%+=:,./-".contains(ch));
+    if plain {
+        return path.to_string();
+    }
+    format!("'{}'", path.replace('\'', "'\\''"))
 }
 
 fn join_numbers(values: &[u32]) -> String {

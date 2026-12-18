@@ -32,8 +32,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.100.1'
-        with:
-          toolchain: '1.100.1'
           components: rustfmt, clippy
 
       # The reference engine. Every differential test runs the same calls here

@@ -77,6 +77,8 @@ pub struct StringMatch {
 /// One instruction that pushes an investigated address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefSite {
+    /// The guest address this site pushes.
+    pub address: i32,
     /// The function containing it.
     pub func: u32,
     /// Which operator in that function, by index into its body.
@@ -247,21 +249,41 @@ pub fn investigate(
         ));
     }
 
-    let mut strings = Vec::with_capacity(request.strings.len());
-    let mut resolved: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    // One scan of the code for every string anchor together. Each anchor
+    // used to rescan every operator in every function, so a batch of N
+    // strings cost N full scans: the pass is the same either way, so it
+    // is done once and indexed by the address each site pushes.
+    let mut found_strings: Vec<(String, Vec<StringMatch>)> =
+        Vec::with_capacity(request.strings.len());
+    let mut wanted_addresses: std::collections::BTreeSet<i32> = Default::default();
     for needle in &request.strings {
         let mut matches = find_string(module, &image, needle.as_bytes());
         matches.sort_by_key(|found| (found.segment, found.segment_offset));
-        let addresses: std::collections::BTreeSet<i32> = matches
+        wanted_addresses.extend(matches.iter().filter_map(|found| found.guest_address));
+        found_strings.push((needle.clone(), matches));
+    }
+    let reference_index = references_to(module, &wanted_addresses);
+
+    let mut strings = Vec::with_capacity(request.strings.len());
+    let mut resolved: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    for (value, matches) in found_strings {
+        let mut references: Vec<RefSite> = matches
             .iter()
             .filter_map(|found| found.guest_address)
+            .flat_map(|guest| {
+                reference_index
+                    .get(&guest)
+                    .into_iter()
+                    .flat_map(|sites| sites.iter().cloned())
+                    .collect::<Vec<_>>()
+            })
             .collect();
-        let references = references_to(module, &addresses);
+        references.sort_by_key(|site| (site.func, site.position));
         for reference in &references {
             resolved.insert(reference.func);
         }
         strings.push(StringAnchor {
-            value: needle.clone(),
+            value,
             matches,
             references,
         });
@@ -364,9 +386,13 @@ fn find_string(module: &Module, image: &DataImage<'_>, needle: &[u8]) -> Vec<Str
     out
 }
 
-/// Every site that pushes one of `addresses` as an `i32.const`.
-fn references_to(module: &Module, addresses: &std::collections::BTreeSet<i32>) -> Vec<RefSite> {
-    let mut out = Vec::new();
+/// Every site that pushes one of `addresses` as an `i32.const`, grouped
+/// by the address pushed, in function and operator order within a group.
+fn references_to(
+    module: &Module,
+    addresses: &std::collections::BTreeSet<i32>,
+) -> std::collections::BTreeMap<i32, Vec<RefSite>> {
+    let mut out: std::collections::BTreeMap<i32, Vec<RefSite>> = Default::default();
     if addresses.is_empty() {
         return out;
     }
@@ -378,7 +404,8 @@ fn references_to(module: &Module, addresses: &std::collections::BTreeSet<i32>) -
                 continue;
             };
             if addresses.contains(value) {
-                out.push(RefSite {
+                out.entry(*value).or_default().push(RefSite {
+                    address: *value,
                     func: index,
                     position,
                     file_offset: func.offsets.get(position).map(|(offset, _)| *offset),
@@ -434,10 +461,14 @@ fn fact(
     let mut indirect_calls = Vec::new();
     if let Some(types) = analysis.call_graph.calls_indirectly.get(&index) {
         for ty_index in types {
+            // By signature, not by type index: the type section can
+            // declare the same signature at two indices, and a call
+            // naming one reaches entries declared with the other.
+            let wanted = module.types.get(*ty_index as usize);
             let candidates: Vec<u32> = analysis
                 .table
                 .values()
-                .filter(|func| crate::analysis::type_index_of(module, **func) == Some(*ty_index))
+                .filter(|func| module.func_type(**func) == wanted)
                 .copied()
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
@@ -454,11 +485,16 @@ fn fact(
     }
     let mut indirect_candidates_from = Vec::new();
     if !table_slots.is_empty()
-        && let Some(own_type) = type_index
+        && let Some(own) = module.func_type(index)
     {
         for (caller, types) in &analysis.call_graph.calls_indirectly {
-            if types.contains(&own_type) {
-                indirect_candidates_from.push((*caller, own_type));
+            // Structural again, for the reason above: the caller's type
+            // index need not be this function's type index.
+            if types
+                .iter()
+                .any(|ty| module.types.get(*ty as usize) == Some(own))
+            {
+                indirect_candidates_from.push((*caller, type_index.expect("checked above")));
             }
         }
     }
@@ -635,7 +671,8 @@ impl Report {
                     out.push(',');
                 }
                 out.push_str(&format!(
-                    "{{\"func\": {}, \"position\": {}, \"file_offset\": {}}}",
+                    "{{\"address\": {}, \"func\": {}, \"position\": {}, \"file_offset\": {}}}",
+                    reference.address,
                     reference.func,
                     reference.position,
                     number_or_null(reference.file_offset.map(i64::from)),

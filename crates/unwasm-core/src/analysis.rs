@@ -911,12 +911,17 @@ impl Analysis {
         start: u32,
         through_the_table: bool,
     ) -> std::collections::BTreeSet<u32> {
-        // Which functions the table holds, by type, so an indirect call can be
-        // resolved to the set it could reach.
-        let mut by_type: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+        // Which functions the table holds, by signature, so an indirect
+        // call can be resolved to the set it could reach. Keyed by the
+        // signature rather than the type index: the type section can
+        // declare the same signature twice, and a call naming one index
+        // reaches entries declared with the other.
+        let signature_key =
+            |ty: &crate::module::FuncType| format!("{:?}->{:?}", ty.params, ty.results);
+        let mut by_type: std::collections::BTreeMap<String, Vec<u32>> = Default::default();
         for func in self.table.values() {
-            if let Some(ty) = type_index_of(module, *func) {
-                by_type.entry(ty).or_default().push(*func);
+            if let Some(ty) = module.func_type(*func) {
+                by_type.entry(signature_key(ty)).or_default().push(*func);
             }
         }
 
@@ -937,7 +942,15 @@ impl Analysis {
                 .into_iter()
                 .flatten()
             {
-                pending.extend(by_type.get(ty).into_iter().flatten().copied());
+                if let Some(wanted) = module.types.get(*ty as usize) {
+                    pending.extend(
+                        by_type
+                            .get(&signature_key(wanted))
+                            .into_iter()
+                            .flatten()
+                            .copied(),
+                    );
+                }
             }
         }
         reached

@@ -156,3 +156,60 @@ fn bare_with_offsets_writes_only_the_asked_for_bodies_and_their_map() {
         "i32.store at the end: {bytes:02x?}"
     );
 }
+
+#[test]
+fn the_brief_attributes_each_match_only_its_own_pushers() {
+    assert!(
+        Command::new("wasm-tools")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success()),
+        "wasm-tools is required by this test and is not runnable"
+    );
+    let dir = scratch("brief-refs");
+    let wat = dir.join("sample.wat");
+    let wasm_path = dir.join("sample.wasm");
+    std::fs::write(
+        &wat,
+        r#"(module
+            (memory (export "memory") 1)
+            (data (i32.const 100) "shared needle here\00")
+            (data (i32.const 300) "shared needle here\00")
+            (func (export "a") (result i32) i32.const 100 i32.load8_u)
+            (func (export "b") (result i32) i32.const 300 i32.load8_u))"#,
+    )
+    .expect("writing fixture");
+    let assembled = Command::new("wasm-tools")
+        .arg("parse")
+        .arg(&wat)
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .expect("running wasm-tools");
+    assert!(assembled.status.success());
+
+    let out = Command::new(env!("CARGO_BIN_EXE_unwasm"))
+        .arg("investigate")
+        .arg(&wasm_path)
+        .arg("--string")
+        .arg("shared needle here")
+        .output()
+        .expect("running unwasm");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let brief = String::from_utf8_lossy(&out.stdout).to_string();
+    let line_for = |guest: &str| {
+        brief
+            .lines()
+            .find(|line| line.contains(&format!("guest {guest}")))
+            .unwrap_or_else(|| panic!("a line for guest {guest}:\n{brief}"))
+            .to_string()
+    };
+    assert!(line_for("100").contains("referenced by f0"), "{brief}");
+    assert!(!line_for("100").contains("f1"), "{brief}");
+    assert!(line_for("300").contains("referenced by f1"), "{brief}");
+    assert!(!line_for("300").contains("f0"), "{brief}");
+}

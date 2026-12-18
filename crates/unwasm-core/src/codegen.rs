@@ -821,7 +821,7 @@ pub struct Options {
     /// [`crate::analysis::analyse`] again here. Reachability expansion in
     /// the CLI needs the same analysis the emitter does, and analysing a
     /// module twice was the whole cost of asking.
-    pub analysis: Option<Analysis>,
+    pub analysis: Option<std::sync::Arc<Analysis>>,
 }
 
 /// Which functions a catalogue names, by index.
@@ -877,7 +877,9 @@ pub fn recognised_functions(
 /// As [`generate`].
 pub fn generate_options(module: &Module, options: &Options) -> Result<Vec<GeneratedFile>> {
     let mut generator = match &options.analysis {
-        Some(analysis) => Generator::with_analysis(module, options.layout, analysis.clone()),
+        Some(analysis) => {
+            Generator::with_analysis(module, options.layout, std::sync::Arc::clone(analysis))
+        }
         None => Generator::new(module, options.layout),
     };
     generator.only = options.only.clone();
@@ -983,7 +985,7 @@ pub fn generate_with_signatures(
 struct Generator<'a> {
     module: &'a Module,
     layout: Layout,
-    analysis: Analysis,
+    analysis: std::sync::Arc<Analysis>,
     out: String,
     parts: Vec<GeneratedFile>,
     /// Which functions to decompile, when only some were asked for.
@@ -1027,10 +1029,18 @@ struct Generator<'a> {
 
 impl<'a> Generator<'a> {
     fn new(module: &'a Module, layout: Layout) -> Self {
-        Self::with_analysis(module, layout, analysis::analyse(module))
+        Self::with_analysis(
+            module,
+            layout,
+            std::sync::Arc::new(analysis::analyse(module)),
+        )
     }
 
-    fn with_analysis(module: &'a Module, layout: Layout, analysis: Analysis) -> Self {
+    fn with_analysis(
+        module: &'a Module,
+        layout: Layout,
+        analysis: std::sync::Arc<Analysis>,
+    ) -> Self {
         Self {
             module,
             layout,
@@ -4915,7 +4925,9 @@ mod tests {
             ..Module::default()
         };
         let mut generator = Generator::new(&module, Layout::Single);
-        generator.analysis.stack_pointer = Some(crate::analysis::StackPointer {
+        std::sync::Arc::get_mut(&mut generator.analysis)
+            .expect("the test holds the only reference")
+            .stack_pointer = Some(crate::analysis::StackPointer {
             global: 0,
             evidence: Evidence::Prologue { functions: 214 },
         });
