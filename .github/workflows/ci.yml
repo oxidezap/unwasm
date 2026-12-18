@@ -26,6 +26,16 @@ on:
         type: string
         default: "5"
         required: false
+      shrink_min_guests:
+        description: "Shrink job: minimum distinct referenced guest addresses"
+        type: string
+        default: "2"
+        required: false
+      shrink_min_ref_funcs:
+        description: "Shrink job: minimum distinct referencing functions"
+        type: string
+        default: "2"
+        required: false
   schedule:
     # Monday, early. Only the `captures` job has anything to do here.
     - cron: '17 5 * * 1'
@@ -230,6 +240,8 @@ jobs:
           python3 tools/shrink_fixture.py discover \
             "fixtures/wasm/${capture}.wasm" \
             --unwasm "$PWD/target/debug/unwasm" \
+            --min-guests "${{ inputs.shrink_min_guests }}" \
+            --min-ref-funcs "${{ inputs.shrink_min_ref_funcs }}" \
             --out "$RUNNER_TEMP/needle.txt" \
             --summary "$RUNNER_TEMP/discover-summary.json"
 
@@ -242,6 +254,8 @@ jobs:
             -o "$RUNNER_TEMP/shrunk.wasm" \
             --needle-file "$RUNNER_TEMP/needle.txt" \
             --mode static \
+            --min-guests "${{ inputs.shrink_min_guests }}" \
+            --min-ref-funcs "${{ inputs.shrink_min_ref_funcs }}" \
             --unwasm "$PWD/target/debug/unwasm" \
             --attempts "${{ inputs.shrink_attempts }}" \
             --seed "${{ inputs.shrink_seed }}" \

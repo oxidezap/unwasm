@@ -143,10 +143,13 @@ def static_facts(report):
     }
 
 
-def static_holds(facts):
-    return (facts["placed_distinct_guests"] >= 2
-            and facts["guests_with_refs"] >= 2
-            and facts["distinct_ref_funcs"] >= 2)
+def static_holds(facts, cfg=None):
+    cfg = cfg or {}
+    min_guests = cfg.get("min_guests", 2)
+    min_ref_funcs = cfg.get("min_ref_funcs", 2)
+    return (facts["placed_distinct_guests"] >= min_guests
+            and facts["guests_with_refs"] >= min_guests
+            and facts["distinct_ref_funcs"] >= min_ref_funcs)
 
 
 def predicate(path, cfg):
@@ -160,7 +163,7 @@ def predicate(path, cfg):
     facts = static_facts(report)
     if facts is None:
         return 2
-    if not static_holds(facts):
+    if not static_holds(facts, cfg):
         return 1
     if cfg["mode"] == "static":
         return 0
@@ -245,6 +248,8 @@ def shrink_summary(cfg, args):
         "input_sha256": sha256(original),
         "attempts": args.attempts,
         "seed": args.seed,
+        "min_guests": cfg.get("min_guests", 2),
+        "min_ref_funcs": cfg.get("min_ref_funcs", 2),
         "wasm_tools": _tool_version(cfg["wasm_tools"]),
         "outcome": "not-run",
     }
@@ -314,20 +319,87 @@ def _tool_version(tool):
     return done.stdout.decode("utf-8", "replace").strip().splitlines()[0]
 
 
+def _uleb(data, pos):
+    result = 0
+    shift = 0
+    while pos < len(data):
+        byte = data[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return result, pos
+        shift += 7
+    raise ValueError("truncated LEB128")
+
+
+def _skip_offset_expr(data, pos):
+    opcode = data[pos]
+    pos += 1
+    if opcode in (0x41, 0x23):
+        _, pos = _uleb(data, pos)
+    if data[pos] != 0x0B:
+        raise ValueError("unsupported offset expression")
+    return pos + 1
+
+
+def segment_payloads(data):
+    """Data segment payloads, for candidate strings only.
+
+    Placement is unwasm's job, not this parser's. Candidates found here
+    are confirmed or refused by investigate before anything uses them.
+    """
+    if data[:4] != b"\0asm":
+        return []
+    payloads = []
+    pos = 8
+    try:
+        while pos < len(data):
+            section = data[pos]
+            pos += 1
+            size, pos = _uleb(data, pos)
+            end = pos + size
+            if section == 11:
+                count, pos = _uleb(data, pos)
+                for _ in range(count):
+                    kind, pos = _uleb(data, pos)
+                    if kind == 1:
+                        pass
+                    elif kind == 0:
+                        pos = _skip_offset_expr(data, pos)
+                    elif kind == 2:
+                        _, pos = _uleb(data, pos)
+                        pos = _skip_offset_expr(data, pos)
+                    else:
+                        raise ValueError("unknown segment kind")
+                    seg_len, pos = _uleb(data, pos)
+                    payloads.append(data[pos:pos + seg_len])
+                    pos += seg_len
+            pos = end
+    except (ValueError, IndexError):
+        return payloads
+    return payloads
+
+
 def discover(args, cfg_base):
     data = Path(args.input).read_bytes()
-    seen = []
-    for match in re.finditer(rb"[ -~]{%d,}" % args.min_length, data):
-        text = match.group().decode("ascii")
-        if text not in seen:
-            seen.append(text)
+    candidates = {}
+    for index, payload in enumerate(segment_payloads(data)):
+        for match in re.finditer(rb"[ -~]{%d,}" % args.min_length, payload):
+            text = match.group().decode("ascii")
+            entry = candidates.setdefault(text, {"segments": set(),
+                                                  "first": index})
+            entry["segments"].add(index)
+            entry["first"] = min(entry["first"], index)
+    ordered = sorted(
+        candidates.items(),
+        key=lambda item: (-len(item[1]["segments"]), item[1]["first"],
+                          item[0]))
     started = time.monotonic()
     tried = 0
-    for text in seen:
+    best = None
+    for text, _entry in ordered:
         if tried >= args.max_candidates:
             break
-        if data.count(text.encode("ascii")) < 2:
-            continue
         if time.monotonic() - started > args.time_budget:
             break
         tried += 1
@@ -336,17 +408,27 @@ def discover(args, cfg_base):
         if report is None:
             continue
         facts = static_facts(report)
-        if facts is None or not static_holds(facts):
+        if facts is None:
             continue
-        Path(args.out).write_text(text, encoding="utf-8")
-        return {
-            "selected": True, "tried": tried,
-            "needle_sha256": sha256(text.encode("utf-8")),
-            "facts": {k: facts[k] for k in
-                      ("matches", "placed_distinct_guests",
-                       "guests_with_refs", "distinct_ref_funcs")},
-        }, 0
-    return {"selected": False, "tried": tried}, 1
+        kept = {k: facts[k] for k in
+                ("matches", "placed_distinct_guests", "guests_with_refs",
+                 "distinct_ref_funcs")}
+        score = (kept["guests_with_refs"], kept["distinct_ref_funcs"])
+        if best is None or score > best[0]:
+            best = (score, {"facts": kept,
+                            "needle_sha256": sha256(text.encode("utf-8"))})
+        if static_holds(facts, cfg_base):
+            Path(args.out).write_text(text, encoding="utf-8")
+            return {
+                "selected": True, "tried": tried,
+                "needle_sha256": sha256(text.encode("utf-8")),
+                "facts": kept,
+            }, 0
+    summary = {"selected": False, "tried": tried,
+               "candidates": len(ordered)}
+    if best is not None:
+        summary["best"] = best[1]
+    return summary, 1
 
 
 SYNTHETIC_NEEDLE = "shared needle here"
@@ -407,6 +489,7 @@ def node_returns(path):
 
 def self_check(args, cfg_base):
     cfg = dict(cfg_base, mode="linked", needle=SYNTHETIC_NEEDLE,
+               min_guests=2, min_ref_funcs=2,
                export_a="first", export_b="second", expect_a=115,
                expect_b=116, mutated_byte=76, expect_a_after=76,
                expect_b_after=77)
@@ -504,6 +587,8 @@ def main(argv=None):
     shrink.add_argument("--mutated-byte", type=int, default=76)
     shrink.add_argument("--expect-a-after", type=int, default=76)
     shrink.add_argument("--expect-b-after", type=int, default=77)
+    shrink.add_argument("--min-guests", type=int, default=2)
+    shrink.add_argument("--min-ref-funcs", type=int, default=2)
     shrink.add_argument("--attempts", type=int, default=100)
     shrink.add_argument("--seed", type=int, default=42)
     shrink.add_argument("--shrink-timeout", type=float, default=600)
@@ -517,9 +602,11 @@ def main(argv=None):
              "holds the static property")
     find.add_argument("input")
     find.add_argument("--out", required=True)
-    find.add_argument("--min-length", type=int, default=20)
-    find.add_argument("--max-candidates", type=int, default=100)
-    find.add_argument("--time-budget", type=float, default=120)
+    find.add_argument("--min-length", type=int, default=12)
+    find.add_argument("--min-guests", type=int, default=2)
+    find.add_argument("--min-ref-funcs", type=int, default=2)
+    find.add_argument("--max-candidates", type=int, default=200)
+    find.add_argument("--time-budget", type=float, default=240)
     find.add_argument("--summary")
     add_common(find)
 
@@ -548,6 +635,8 @@ def main(argv=None):
                 encoding="utf-8").rstrip("\n")
         cfg.update({
             "needle": needle, "mode": args.mode,
+            "min_guests": args.min_guests,
+            "min_ref_funcs": args.min_ref_funcs,
             "export_a": args.export_a, "export_b": args.export_b,
             "expect_a": args.expect_a, "expect_b": args.expect_b,
             "mutated_byte": args.mutated_byte,
@@ -558,7 +647,10 @@ def main(argv=None):
         emit(summary, args.summary)
         return code
     if args.command == "discover":
-        summary, code = discover(args, dict(cfg, mode="static", needle=""))
+        cfg.update({"mode": "static", "needle": "",
+                    "min_guests": args.min_guests,
+                    "min_ref_funcs": args.min_ref_funcs})
+        summary, code = discover(args, cfg)
         emit(summary, args.summary)
         return code
     summary, code = self_check(args, cfg)
