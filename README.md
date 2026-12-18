@@ -775,6 +775,40 @@ no full output has to be trimmed afterwards. A slot in the table is not
 proof a function was invoked, and having no direct caller is not the same
 as being unreachable.
 
+Reducing a fixture before investigating it is piloted in
+`crates/unwasm-cli/tests/shrink.rs`. There is no shrink command in unwasm
+and no runtime dependency behind the pilot. The test builds a synthetic
+module of 38118 bytes with 32 functions. Two functions push two copies of
+one string at guest addresses 100 and 300. Thirty unrelated functions and
+a 30720 byte unrelated data segment sit beside them. A predicate the test
+compiles runs `wasm-tools validate`, then `unwasm investigate`, then both
+exports in node. It exits 0 only when exactly two matches remain at
+distinct guest addresses, pushed by distinct functions, and the exports
+still return 115 and 116. It exits 1 when a valid module loses the
+property and 2 when a check fails or times out. A control with one copy
+of the string and an invalid file pin those two outcomes, and the test
+asserts the input file is byte for byte unchanged after shrinking.
+
+```console
+$ cargo test -p unwasm-cli --test shrink -- --nocapture
+```
+
+Measured on a 2 core aarch64 Linux host with `wasm-tools` at 1.264.0, the
+version CI pins, and with `--attempts 100 --seed 42`, shrink took a median
+of 3.90 seconds over 3 runs. The candidate was 122 bytes against the
+original 38118 bytes, with SHA-256 `dfc6802b10c98eac79b36596ac9e9eac70c5a5cb98fc76464dfb50accd139064`
+against `b950e3ddf3c05f6a0f8e24026496e77cf9b98900d0abad88cdce0f319dcff59e`.
+The same predicate took a median of 45.8ms on the original and 46.1ms on
+the candidate over 10 alternating runs each, so the cost of the check did
+not drop at this size. Process startup dominates it. A variant without
+the node execution check reached 96 bytes but dropped both loads and both
+exports, so it kept the investigated pushes while changing what the
+functions return. The execution anchor stays in the predicate for any
+fixture that still has to run. Offsets in the candidate belong to the
+candidate. No captured module was measured. Fetching the corpus builds
+the xtask and wa-store crates in release mode, so that measurement
+belongs to the CI tier rather than to this pilot.
+
 Prebuilt binaries for Linux x86_64 and ARM64 are built by the `CLI`
 workflow as versioned artifacts with a SHA-256 checksum file beside each
 tarball. The workflow publishes no release.

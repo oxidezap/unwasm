@@ -17,5 +17,11 @@ unwasm-core.workspace = true
 # dependency; the CLI is the only binary that writes reports.
 sha2 = "0.11.3"
 
+# Tests only: the SHA-256 the pilot measurement prints. The same crate the
+# binary already uses for investigation reports, so no new crate enters the
+# lockfile.
+[dev-dependencies]
+sha2 = "0.11.3"
+
 [lints]
 workspace = true
