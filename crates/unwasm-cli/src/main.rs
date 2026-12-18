@@ -535,21 +535,59 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
     // they were all in the file is how a trimmed output gets reported as a
     // full one.
     let import_count = module.func_imports.len() as u32;
-    let bodies = only
+    let selected = only
         .iter()
         .filter(|index| {
             **index >= import_count && ((*index - import_count) as usize) < module.funcs.len()
         })
         .count();
+    // Stubs actually emitted for selected functions, read back from the
+    // output rather than inferred from the selection: `--stub-recognised`
+    // can stub a function the selection asked for in full, and counting
+    // it as a body would overstate what was written. Stub lines name
+    // their function (`function #n was not decompiled …`), so the count
+    // is the intersection with the selection, not every stub in the file.
+    let selected_stubs: usize = {
+        let mut stubbed_selected = std::collections::BTreeSet::new();
+        for file in &files {
+            let mut rest = file.contents.as_str();
+            while let Some(at) = rest.find("function #") {
+                let after = &rest[at + "function #".len()..];
+                let numbers: String = after.chars().take_while(char::is_ascii_digit).collect();
+                if let Ok(index) = numbers.parse::<u32>()
+                    && only.contains(&index)
+                {
+                    stubbed_selected.insert(index);
+                }
+                rest = after;
+            }
+        }
+        stubbed_selected.len()
+    };
+    let emitted_stubs = selected_stubs;
+    let bodies = selected.saturating_sub(emitted_stubs);
+    let stubs = if bare {
+        emitted_stubs
+    } else if !only.is_empty() {
+        module.funcs.len() - bodies
+    } else {
+        emitted_stubs
+    };
     let scope = if bare {
-        format!(
-            "{bodies} bodies of {} functions, no stubs",
-            module.funcs.len()
-        )
+        if stubs == 0 {
+            format!(
+                "{bodies} bodies of {} functions, no stubs",
+                module.funcs.len()
+            )
+        } else {
+            format!(
+                "{bodies} bodies and {stubs} stubs of {} functions",
+                module.funcs.len()
+            )
+        }
     } else if !only.is_empty() {
         format!(
-            "{bodies} bodies and {} stubs of {} functions",
-            module.funcs.len() - bodies,
+            "{bodies} bodies and {stubs} stubs of {} functions",
             module.funcs.len()
         )
     } else {
@@ -573,7 +611,18 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
                 .find(|file| file.name == "offsets.json")
                 .ok_or("the generator wrote no offsets map")?;
             let at = parent.join("offsets.json");
-            std::fs::write(&at, &offsets.contents)
+            // The map names the file its lines are in. Written unchanged
+            // it would point at a `mod.rs` that was never written, beside
+            // a slice.rs that was.
+            let destination_name = Path::new(&destination).file_name().map_or_else(
+                || destination.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            let contents = offsets.contents.replace(
+                "\"file\": \"mod.rs\"",
+                &format!("\"file\": \"{destination_name}\""),
+            );
+            std::fs::write(&at, &contents)
                 .map_err(|error| format!("writing {}: {error}", at.display()))?;
             beside = format!(" plus {}", at.display());
         }

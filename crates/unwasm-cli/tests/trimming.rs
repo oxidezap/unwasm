@@ -103,6 +103,11 @@ fn bare_with_offsets_writes_only_the_asked_for_bodies_and_their_map() {
         !map.contains("\"index\": 3"),
         "no span for a function not written:\n{map}"
     );
+    assert!(
+        map.contains("\"file\": \"slice.rs\""),
+        "the map names the file written:\n{map}"
+    );
+    assert!(!map.contains("mod.rs"), "not a file never written:\n{map}");
     assert_eq!(map.matches('{').count(), map.matches('}').count(), "{map}");
 
     // Every span lands inside the file, and the store's span ends with the
