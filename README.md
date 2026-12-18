@@ -822,6 +822,19 @@ the pushes and changed the returns. Linked mode therefore mutates
 memory instead of trusting baseline values. Offsets in any candidate
 belong to that candidate.
 
+The manual CI job measured the smallest capture in static mode.
+Discovery tried 106 strings from the data segments and selected the
+first whose report already held the property, with three placed
+occurrences and two distinct referencing functions. Shrink at the same
+attempts and seed took 188.1 seconds and reduced 239926 bytes to
+16160 bytes, a 93.3% cut, while keeping at least two referenced
+distinct guest addresses with two distinct referencing functions. The
+predicate median was 55.0ms before and 53.9ms after over five
+repetitions on each side, so the check did not get faster. The reduced
+capture is an investigation fixture for that one question. Static
+mode does not claim it executes like the capture, and no capture bytes
+or offsets from it belong in this repository.
+
 Prebuilt binaries for Linux x86_64 and ARM64 are built by the `CLI`
 workflow as versioned artifacts with a SHA-256 checksum file beside each
 tarball. The workflow publishes no release.
