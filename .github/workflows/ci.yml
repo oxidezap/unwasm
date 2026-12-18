@@ -270,11 +270,12 @@ jobs:
           echo "recipe exit ${code}" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
           name: shrink-summaries
           path: |
             ${{ runner.temp }}/synthetic-summary.json
             ${{ runner.temp }}/discover-summary.json
             ${{ runner.temp }}/capture-summary.json
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30

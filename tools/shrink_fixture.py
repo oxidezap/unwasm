@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -211,7 +212,8 @@ def predicate_command(cfg, tmpdir):
     wrapper = Path(tmpdir) / "predicate"
     wrapper.write_text(
         "#!/bin/sh\nexec {} {} _predicate \"$@\"\n".format(
-            shutil.which("python3") or sys.executable, script))
+            shlex.quote(shutil.which("python3") or sys.executable),
+            shlex.quote(str(script))))
     wrapper.chmod(0o755)
     env = dict(os.environ)
     env[CONFIG_ENV] = json.dumps(cfg)
@@ -296,8 +298,11 @@ def shrink_summary(cfg, args):
         if code == 0:
             summary["outcome"] = "preserved"
             return summary, 0
-        summary["outcome"] = "candidate-not-preserved"
-        return summary, 1
+        if code == 1:
+            summary["outcome"] = "candidate-not-preserved"
+            return summary, 1
+        summary["outcome"] = "candidate-check-failed"
+        return summary, 2
 
 
 def _facts_for(cfg, target):
@@ -449,9 +454,8 @@ def synthetic_wat(second_string=SYNTHETIC_NEEDLE, first_body=None,
         f'  (func (export "second") (result i32) {second_body})',
     ]
     if dead_refs:
-        parts.append(
-            "  (func (result i32) i32.const 100 i32.load8_u drop "
-            "i32.const 300 i32.load8_u)")
+        parts.append("  (func (result i32) i32.const 100 i32.load8_u)")
+        parts.append("  (func (result i32) i32.const 300 i32.load8_u)")
     for i in range(30):
         start = 1000 + i * 7919
         body = f"i32.const {start}" + "".join(
@@ -517,23 +521,34 @@ def self_check(args, cfg_base):
             "hardcoded",
             first_body="i32.const 115", second_body="i32.const 116",
             dead_refs=True)
+        constant_returns = build(
+            "constant-returns",
+            first_body="i32.const 100 drop i32.const 115",
+            second_body="i32.const 300 drop i32.const 116")
         invalid = tmp / "invalid.wasm"
         invalid.write_bytes(b"not wasm")
         expected = {"original": 0, "single": 1, "wrong": 1,
-                    "hardcoded": 1, "invalid": 2}
+                    "hardcoded": 1, "constant-returns": 1, "invalid": 2}
         classify("original", original)
         classify("single", single)
         classify("wrong", wrong)
         classify("hardcoded", hardcoded)
+        classify("constant-returns", constant_returns)
         classify("invalid", invalid)
         checks_ok = all(cases[name]["predicate_exit"] == code
                         for name, code in expected.items())
         # The single-copy control still returns the anchored values, so
         # its exit 1 isolates the missing static property. The hardcoded
-        # control also returns them, so its exit 1 comes from the linked
-        # check refusing references that are not the executed exports.
+        # control passes the static property through two dead functions
+        # and also returns the anchored values, so its exit 1 comes from
+        # the linked check refusing references outside the exports. The
+        # constant-returns control keeps the references in the exports
+        # and returns constants, so its exit 1 comes from the memory
+        # mutation step of the linked check.
         isolation_ok = (cases["single"]["node_returns"] == [115, 116]
-                        and cases["hardcoded"]["node_returns"] == [115, 116])
+                        and cases["hardcoded"]["node_returns"] == [115, 116]
+                        and cases["constant-returns"]["node_returns"]
+                        == [115, 116])
         output = tmp / "shrunk.wasm"
         shrink_args = argparse.Namespace(
             input=str(original), output=str(output),
