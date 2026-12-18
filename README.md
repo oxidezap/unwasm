@@ -806,9 +806,8 @@ means the candidate passes the predicate. Exit 1 means the measurement
 completed and the candidate does not pass. Exit 2 covers tool failure,
 invalid modules, signals and timeouts. The normal
 `cargo test --workspace` run does not shrink anything. The synthetic
-self-check and the capture experiment run in the manual
-`Shrink recipe` workflow, which uploads summaries only and never a
-wasm file.
+self-check and the capture experiment run in the manual `shrink` job
+of the CI workflow, which uploads summaries only and never a wasm file.
 
 On a 2 core aarch64 Linux host with `wasm-tools` at 1.264.0 and five
 predicate repetitions on each side, the linked synthetic shrink took a
