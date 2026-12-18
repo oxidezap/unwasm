@@ -1876,7 +1876,8 @@ fn dump(image: &unwasm_core::analysis::DataImage<'_>, address: i32, length: usiz
     let _ = writeln!(
         out,
         "At {} into the segment; the byte is at file offset {} — that is what `bytes` and `patch` take.",
-        located.offset, located.file_offset
+        located.source_offset + located.offset,
+        located.file_offset
     );
 
     // What is actually readable: the read stops where the segment does rather

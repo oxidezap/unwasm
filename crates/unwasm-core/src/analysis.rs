@@ -2636,12 +2636,24 @@ fn demangle_type(mangled: &str) -> (String, String) {
 pub struct Located {
     /// Which data segment, by index into [`Module::datas`].
     pub segment: u32,
-    /// Where the segment starts in guest memory.
+    /// Where the placed bytes start in guest memory. For a passive
+    /// segment this is the `memory.init` destination, not a base
+    /// extrapolated over the part of the segment that was never copied:
+    /// there is no guest address for the uncopied prefix, and inventing
+    /// one would put a destination below the source offset (guest 0
+    /// copying from offset 5) past the end of guest memory.
     pub base: u32,
-    /// How far into the segment the address is.
+    /// How far into the placed bytes the address is. `base + offset` is
+    /// the address, and `length - offset` is what remains readable.
     pub offset: u32,
-    /// The segment's length in bytes.
+    /// The placed length in bytes: the whole segment for an active one,
+    /// the copied range for a passive one.
     pub length: u32,
+    /// Where the placed bytes start inside the original segment. Zero
+    /// for an active segment; the copy source offset for a passive one.
+    /// The position in the segment as written in the file is
+    /// `source_offset + offset`.
+    pub source_offset: u32,
     /// Whether the segment declares its own address.
     ///
     /// An active segment carries a constant offset. A passive one carries none
@@ -2691,7 +2703,6 @@ struct Placed<'a> {
     active: bool,
     file_offset: u32,
     source_offset: u32,
-    segment_base: u32,
 }
 
 /// The data segments as one addressable image.
@@ -2719,41 +2730,35 @@ impl<'a> DataImage<'a> {
             // bytes before its source offset and past its length were
             // never written to memory, so they have no guest address
             // however readable they are in the file.
-            let (base, active, bytes, file_offset, source_offset, segment_base) =
-                match segment.offset {
-                    Some(ConstExpr::I32(base)) => (
-                        base as u32,
-                        true,
-                        segment.bytes.as_slice(),
-                        segment.file_offset,
-                        0,
-                        base as u32,
-                    ),
-                    Some(_) => continue,
-                    None => match placements.get(&(index as u32)) {
-                        Some(placement) => {
-                            let start = placement.offset as usize;
-                            let end = start
-                                .saturating_add(placement.length as usize)
-                                .min(segment.bytes.len());
-                            let Some(slice) = segment.bytes.get(start..end) else {
-                                continue;
-                            };
-                            (
-                                placement.address as u32,
-                                false,
-                                slice,
-                                segment.file_offset + placement.offset,
-                                placement.offset,
-                                match (placement.address as u32).checked_sub(placement.offset) {
-                                    Some(base) => base,
-                                    None => continue,
-                                },
-                            )
-                        }
-                        None => continue,
-                    },
-                };
+            let (base, active, bytes, file_offset, source_offset) = match segment.offset {
+                Some(ConstExpr::I32(base)) => (
+                    base as u32,
+                    true,
+                    segment.bytes.as_slice(),
+                    segment.file_offset,
+                    0,
+                ),
+                Some(_) => continue,
+                None => match placements.get(&(index as u32)) {
+                    Some(placement) => {
+                        let start = placement.offset as usize;
+                        let end = start
+                            .saturating_add(placement.length as usize)
+                            .min(segment.bytes.len());
+                        let Some(slice) = segment.bytes.get(start..end) else {
+                            continue;
+                        };
+                        (
+                            placement.address as u32,
+                            false,
+                            slice,
+                            segment.file_offset + placement.offset,
+                            placement.offset,
+                        )
+                    }
+                    None => continue,
+                },
+            };
             if !bytes.is_empty() {
                 segments.push(Placed {
                     index: index as u32,
@@ -2762,7 +2767,6 @@ impl<'a> DataImage<'a> {
                     active,
                     file_offset,
                     source_offset,
-                    segment_base,
                 });
             }
         }
@@ -2805,9 +2809,10 @@ impl<'a> DataImage<'a> {
             .max_by_key(|placed| placed.index)
             .map(|placed| Located {
                 segment: placed.index,
-                base: placed.segment_base,
-                offset: placed.source_offset + (address - placed.base),
+                base: placed.base,
+                offset: address - placed.base,
                 length: placed.bytes.len() as u32,
+                source_offset: placed.source_offset,
                 active: placed.active,
                 file_offset: placed.file_offset + (address - placed.base),
             })
@@ -2823,9 +2828,10 @@ impl<'a> DataImage<'a> {
             .max_by_key(|placed| placed.base)
             .map(|placed| Located {
                 segment: placed.index,
-                base: placed.segment_base,
-                offset: placed.source_offset + (address - placed.base),
+                base: placed.base,
+                offset: address - placed.base,
                 length: placed.bytes.len() as u32,
+                source_offset: placed.source_offset,
                 active: placed.active,
                 file_offset: placed.file_offset + (address - placed.base),
             })
@@ -2886,9 +2892,10 @@ impl<'a> DataImage<'a> {
                 if window == wanted {
                     found.push(Located {
                         segment: placed.index,
-                        base: placed.segment_base,
-                        offset: placed.source_offset + offset as u32,
+                        base: placed.base,
+                        offset: offset as u32,
                         length: placed.bytes.len() as u32,
+                        source_offset: placed.source_offset,
                         active: placed.active,
                         file_offset: placed.file_offset + offset as u32,
                     });
@@ -2917,9 +2924,10 @@ impl<'a> DataImage<'a> {
                 if window == needle {
                     found.push(Located {
                         segment: placed.index,
-                        base: placed.segment_base,
-                        offset: placed.source_offset + offset as u32,
+                        base: placed.base,
+                        offset: offset as u32,
                         length: placed.bytes.len() as u32,
+                        source_offset: placed.source_offset,
                         active: placed.active,
                         file_offset: placed.file_offset + offset as u32,
                     });
@@ -2936,11 +2944,11 @@ impl<'a> DataImage<'a> {
             .iter()
             .map(|placed| PlacedSegment {
                 segment: placed.index,
-                base: placed.segment_base,
+                base: placed.base,
                 length: placed.bytes.len() as u32,
+                source_offset: placed.source_offset,
                 active: placed.active,
                 file_offset: placed.file_offset,
-                source_offset: placed.source_offset,
             })
             .collect()
     }

@@ -1494,3 +1494,65 @@ fn a_copied_match_reports_its_offset_in_the_original_segment() {
         "file offset lands on the match"
     );
 }
+
+#[test]
+fn a_partial_copy_to_guest_zero_keeps_its_guest_range() {
+    // Copying seven bytes from source offset 5 to guest 0 is valid and
+    // the copy landed at 0, even though the segment's uncopied prefix
+    // has no guest address to extrapolate a base from. The copied
+    // range, the position in the original segment, and the file
+    // offset are three different axes and each is reported as itself.
+    let wasm = common::assemble(
+        "partial-copy-guest-zero",
+        r#"(module
+            (memory (export "memory") 1)
+            (func (export "init")
+                i32.const 0 i32.const 5 i32.const 7 memory.init 0)
+            (data "01234needle\00")
+            (func (export "reader") (result i32) i32.const 0 i32.load8_u))"#,
+    );
+    let module = Module::parse(&wasm).expect("valid");
+    let analysis = analysis::analyse(&module);
+    let report = investigation::investigate(
+        &module,
+        &analysis,
+        &wasm,
+        &investigation::Request {
+            strings: vec!["needle".to_string()],
+            addresses: vec![0],
+            ..Default::default()
+        },
+        &digest,
+    );
+    let anchor = &report.strings[0];
+    assert_eq!(anchor.matches.len(), 1, "{anchor:?}");
+    assert_eq!(anchor.matches[0].guest_address, Some(0), "{anchor:?}");
+    assert_eq!(anchor.matches[0].segment_offset, 5, "{anchor:?}");
+    let at = anchor.matches[0].file_offset as usize;
+    assert_eq!(
+        &wasm[at..at + 6],
+        b"needle",
+        "file offset lands on the match in the file"
+    );
+    assert_eq!(
+        anchor
+            .references
+            .iter()
+            .map(|site| site.func)
+            .collect::<Vec<_>>(),
+        [0, 1],
+        "the init destination and the reader both push guest 0: {anchor:?}"
+    );
+    let located = report.addresses[0]
+        .located
+        .expect("the copied range covers 0");
+    assert_eq!(located.base, 0);
+    assert_eq!(located.offset, 0, "offset inside the copied range");
+    assert_eq!(
+        located.length, 7,
+        "only the copied bytes are readable there"
+    );
+    assert_eq!(located.source_offset, 5);
+    assert_eq!(located.address(), 0);
+    assert_eq!(report.addresses[0].text.as_deref(), Some("needle"));
+}

@@ -363,7 +363,7 @@ fn find_string(module: &Module, image: &DataImage<'_>, needle: &[u8]) -> Vec<Str
         out.push(StringMatch {
             guest_address: Some(located.address() as i32),
             segment: located.segment,
-            segment_offset: located.offset,
+            segment_offset: located.source_offset + located.offset,
             file_offset: located.file_offset,
             active: located.active,
         });
@@ -721,11 +721,12 @@ impl Report {
                 || "null".to_string(),
                 |located| {
                     format!(
-                        "{{\"segment\": {}, \"base\": {}, \"offset\": {}, \"length\": {}, \
-                         \"active\": {}, \"file_offset\": {}}}",
+                        "{{\"segment\": {}, \"base\": {}, \"offset\": {}, \"source_offset\": {}, \
+                         \"length\": {}, \"active\": {}, \"file_offset\": {}}}",
                         located.segment,
                         located.base,
                         located.offset,
+                        located.source_offset,
                         located.length,
                         located.active,
                         located.file_offset,
