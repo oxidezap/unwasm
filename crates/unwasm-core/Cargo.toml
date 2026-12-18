@@ -10,7 +10,7 @@ publish.workspace = true
 # The only dependency. Decoding is the one part of this that is not the point of
 # the project, and wasmparser is the reference decoder — writing another one
 # would spend the iteration budget on bytes we already know how to read.
-wasmparser = { version = "0.254", default-features = false, features = ["std", "validate"] }
+wasmparser.workspace = true
 
 [lints]
 workspace = true

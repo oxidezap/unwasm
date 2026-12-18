@@ -85,7 +85,8 @@ fn main() -> Result<()> {
                     release: "bundle-store".into(),
                 }],
                 &destination.unwrap_or(root.join("fixtures/wasm")),
-            )
+            )?;
+            Ok(())
         }
     }
 }

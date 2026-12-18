@@ -27,15 +27,18 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: '1.100.1'
+        with:
+          toolchain: '1.100.1'
           components: rustfmt, clippy
 
       # The reference engine. Every differential test runs the same calls here
       # and in the generated Rust, and compares both against each other.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
 
@@ -66,7 +69,7 @@ jobs:
 
       - name: Install wasm-tools
         run: |
-          version=1.254.0
+          version=1.264.0
           url="https://github.com/bytecodealliance/wasm-tools/releases/download/v${version}/wasm-tools-${version}-x86_64-linux.tar.gz"
           mkdir -p "$HOME/.local/bin"
           curl -fsSL "$url" | tar -xz --strip-components=1 -C "$HOME/.local/bin" \
@@ -105,13 +108,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.1'
       - uses: Swatinem/rust-cache@v2
 
       # The reference engine, for the one test in this tier that runs a capture
       # rather than reading it.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
 
