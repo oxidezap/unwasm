@@ -775,6 +775,68 @@ no full output has to be trimmed afterwards. A slot in the table is not
 proof a function was invoked, and having no direct caller is not the same
 as being unreachable.
 
+Reducing a fixture before investigating it is an opt-in maintenance
+recipe in `tools/shrink_fixture.py`. It is not a unwasm command and it
+adds no runtime dependency. The script drives `wasm-tools shrink` with
+a generated predicate and writes a summary with sizes, hashes, counts
+and timings only. Summaries carry no guest addresses, file offsets or
+needle text, and the input file is never written.
+
+The static predicate requires a valid module in which
+`unwasm investigate` resolves the chosen string at at least two distinct
+guest addresses, with references from at least two distinct functions.
+Static mode proves nothing about execution. The linked predicate is for
+import-free synthetic modules. It also requires the referencing
+functions to be the configured exports, then writes a different byte at
+each referenced address in node and requires both returns to change. A
+candidate whose exports return constants fails linked mode even when
+the baseline values match.
+
+```console
+$ python3 tools/shrink_fixture.py self-check --attempts 100
+$ python3 tools/shrink_fixture.py shrink capture-to-investigate.wasm \
+    -o shrunk.wasm --needle-file needle.txt --mode static \
+    --attempts 100 --seed 42 --summary summary.json
+```
+
+Parameters are pinned on the command line. They cover the input, the
+needle or its file, the mode, the linked expectations, attempts, seed,
+per-check timeout, shrink timeout and check repetitions. Driver exit 0
+means the candidate passes the predicate. Exit 1 means the measurement
+completed and the candidate does not pass. Exit 2 covers tool failure,
+invalid modules, signals and timeouts. The normal
+`cargo test --workspace` run does not shrink anything. The synthetic
+self-check and the capture experiment run in the manual `shrink` job
+of the CI workflow, which uploads summaries only and never a wasm file.
+
+On a 2 core aarch64 Linux host with `wasm-tools` at 1.264.0 and five
+predicate repetitions on each side, the linked synthetic shrink took a
+median of 11.56 seconds over three runs, with a range of 11.34 to
+14.39 seconds. It reduced 38118 bytes to 131 bytes with the same
+candidate hash on every run. Predicate medians per run ranged from
+0.108 to 0.227 seconds before shrinking and from 0.111 to 0.147
+seconds after it. At this size the check cost is process startup, so
+it did not fall with the module size. An earlier static-only variant
+reached 96 bytes but dropped both loads and both exports, which kept
+the pushes and changed the returns. Linked mode therefore mutates
+memory instead of trusting baseline values. Offsets in any candidate
+belong to that candidate.
+
+The manual CI job measured the smallest capture in static mode.
+Discovery tried 106 strings from the data segments and selected the
+first whose report already held the property, with three placed
+occurrences and two distinct referencing functions. Shrink at the same
+attempts and seed took 275.7 seconds in the final run, after 188.1
+seconds in an earlier run that produced the same candidate hash. It
+reduced 239926 bytes to 16160 bytes, a 93.3% cut, while keeping at
+least two referenced distinct guest addresses with two distinct
+referencing functions. The predicate median in the final run was
+87.0ms before and 79.2ms after over five repetitions on each side, so
+the check did not get faster. The reduced
+capture is an investigation fixture for that one question. Static
+mode does not claim it executes like the capture, and no capture bytes
+or offsets from it belong in this repository.
+
 Prebuilt binaries for Linux x86_64 and ARM64 are built by the `CLI`
 workflow as versioned artifacts with a SHA-256 checksum file beside each
 tarball. The workflow publishes no release.

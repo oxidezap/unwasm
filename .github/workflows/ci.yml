@@ -5,6 +5,37 @@ on:
     branches: [master, main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      shrink_capture:
+        description: "Shrink job: capture id from fixtures/captures.sha256"
+        type: string
+        default: "COs9e0Kj0ic"
+        required: false
+      shrink_attempts:
+        description: "Shrink job: wasm-tools shrink attempts"
+        type: string
+        default: "100"
+        required: false
+      shrink_seed:
+        description: "Shrink job: wasm-tools shrink seed"
+        type: string
+        default: "42"
+        required: false
+      shrink_check_reps:
+        description: "Shrink job: predicate repetitions before and after"
+        type: string
+        default: "5"
+        required: false
+      shrink_min_guests:
+        description: "Shrink job: minimum distinct referenced guest addresses"
+        type: string
+        default: "2"
+        required: false
+      shrink_min_ref_funcs:
+        description: "Shrink job: minimum distinct referencing functions"
+        type: string
+        default: "2"
+        required: false
   schedule:
     # Monday, early. Only the `captures` job has anything to do here.
     - cron: '17 5 * * 1'
@@ -150,3 +181,101 @@ jobs:
       # runs here rather than in `check`, and why it ran nowhere before.
       - name: What the real toolchain emits
         run: cargo test --test emscripten -- --ignored --nocapture
+
+  # The opt-in shrink experiment for tools/shrink_fixture.py. Manual only, so
+  # a pull request never pays for it and never needs the corpus fetch. It
+  # uploads summary JSON only. No wasm output, guest address, file offset or
+  # needle text leaves the runner.
+  shrink:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.1'
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Install wasm-tools 1.264.0 with its pinned digest
+        run: |
+          version=1.264.0
+          digest=cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1
+          tarball="wasm-tools-${version}-x86_64-linux.tar.gz"
+          mkdir -p "$HOME/.local/bin" "$RUNNER_TEMP/wasm-tools"
+          curl -fsSL "https://github.com/bytecodealliance/wasm-tools/releases/download/v${version}/${tarball}" \
+            -o "$RUNNER_TEMP/${tarball}"
+          echo "${digest}  $RUNNER_TEMP/${tarball}" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/${tarball}" -C "$RUNNER_TEMP/wasm-tools" --strip-components=1 \
+            "wasm-tools-${version}-x86_64-linux/wasm-tools"
+          cp "$RUNNER_TEMP/wasm-tools/wasm-tools" "$HOME/.local/bin/wasm-tools"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          wasm-tools --version
+
+      - name: Fetch the captures
+        run: cargo xt fetch-captures
+
+      - name: Build the CLI
+        run: cargo build -p unwasm-cli
+
+      - name: Synthetic self-check in linked mode
+        run: |
+          python3 tools/shrink_fixture.py self-check \
+            --unwasm "$PWD/target/debug/unwasm" \
+            --attempts "${{ inputs.shrink_attempts }}" \
+            --seed "${{ inputs.shrink_seed }}" \
+            --check-reps "${{ inputs.shrink_check_reps }}" \
+            --summary "$RUNNER_TEMP/synthetic-summary.json"
+
+      - name: Discover a needle on the capture
+        run: |
+          capture="${{ inputs.shrink_capture }}"
+          case "$capture" in
+            *[!A-Za-z0-9_-]*|'') echo "bad capture id" >&2; exit 1 ;;
+          esac
+          python3 tools/shrink_fixture.py discover \
+            "fixtures/wasm/${capture}.wasm" \
+            --unwasm "$PWD/target/debug/unwasm" \
+            --min-guests "${{ inputs.shrink_min_guests }}" \
+            --min-ref-funcs "${{ inputs.shrink_min_ref_funcs }}" \
+            --out "$RUNNER_TEMP/needle.txt" \
+            --summary "$RUNNER_TEMP/discover-summary.json"
+
+      - name: Shrink the capture in static mode
+        run: |
+          capture="${{ inputs.shrink_capture }}"
+          set +e
+          python3 tools/shrink_fixture.py shrink \
+            "fixtures/wasm/${capture}.wasm" \
+            -o "$RUNNER_TEMP/shrunk.wasm" \
+            --needle-file "$RUNNER_TEMP/needle.txt" \
+            --mode static \
+            --min-guests "${{ inputs.shrink_min_guests }}" \
+            --min-ref-funcs "${{ inputs.shrink_min_ref_funcs }}" \
+            --unwasm "$PWD/target/debug/unwasm" \
+            --attempts "${{ inputs.shrink_attempts }}" \
+            --seed "${{ inputs.shrink_seed }}" \
+            --check-reps "${{ inputs.shrink_check_reps }}" \
+            --shrink-timeout 900 \
+            --summary "$RUNNER_TEMP/capture-summary.json"
+          code=$?
+          set -e
+          # 0 preserved the property. 1 is a completed measurement with a
+          # null result. 2 is a tool or check failure and fails the run.
+          if [ "$code" -gt 1 ]; then exit "$code"; fi
+          echo "recipe exit ${code}" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: shrink-summaries
+          path: |
+            ${{ runner.temp }}/synthetic-summary.json
+            ${{ runner.temp }}/discover-summary.json
+            ${{ runner.temp }}/capture-summary.json
+          if-no-files-found: warn
+          retention-days: 30
