@@ -2651,6 +2651,21 @@ impl Located {
     }
 }
 
+/// One segment the image placed, as a caller sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacedSegment {
+    /// Which data segment, by index into [`Module::datas`].
+    pub segment: u32,
+    /// Where it starts in guest memory.
+    pub base: u32,
+    /// Its length in bytes.
+    pub length: u32,
+    /// Whether the segment declares its own address.
+    pub active: bool,
+    /// Where its first byte sits in the wasm file.
+    pub file_offset: u32,
+}
+
 /// One placed data segment.
 struct Placed<'a> {
     index: u32,
@@ -2823,6 +2838,52 @@ impl<'a> DataImage<'a> {
             }
         }
         found
+    }
+
+    /// Every address at which `needle` appears in the placed segments.
+    ///
+    /// The byte form of [`Self::find32`], for the string search an
+    /// investigation starts from: an anchor text in the data first, then
+    /// the functions that push its address.
+    #[must_use]
+    pub fn find_bytes(&self, needle: &[u8]) -> Vec<Located> {
+        let mut found = Vec::new();
+        if needle.is_empty() {
+            return found;
+        }
+        for placed in &self.segments {
+            if placed.bytes.len() < needle.len() {
+                continue;
+            }
+            for (offset, window) in placed.bytes.windows(needle.len()).enumerate() {
+                if window == needle {
+                    found.push(Located {
+                        segment: placed.index,
+                        base: placed.base,
+                        offset: offset as u32,
+                        length: placed.bytes.len() as u32,
+                        active: placed.active,
+                        file_offset: placed.file_offset + offset as u32,
+                    });
+                }
+            }
+        }
+        found
+    }
+
+    /// The segments the image placed, in address order.
+    #[must_use]
+    pub fn placed_segments(&self) -> Vec<PlacedSegment> {
+        self.segments
+            .iter()
+            .map(|placed| PlacedSegment {
+                segment: placed.index,
+                base: placed.base,
+                length: placed.bytes.len() as u32,
+                active: placed.active,
+                file_offset: placed.file_offset,
+            })
+            .collect()
     }
 
     /// The NUL-terminated readable text at an address, spaces included.

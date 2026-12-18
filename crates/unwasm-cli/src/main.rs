@@ -32,6 +32,8 @@ usage:
   unwasm constants <module.wasm> <value> [--data]
   unwasm patch     <module.wasm> <offset> <value> -o <patched.wasm>
   unwasm inspect   <module.wasm>
+  unwasm investigate <module.wasm> [--string <text>]... [--func <indices>]
+                    [--address <n>]... [--json] [-o <report.json>]
 
 Every command takes the module first and its flags after it, and every one
 answers `--help` on its own.
@@ -178,6 +180,7 @@ fn run(arguments: &[String]) -> Result<String, String> {
         Some("patch") => patch(&arguments[1..]),
         Some("constants") => constants(&arguments[1..]),
         Some("inspect") => inspect(&arguments[1..]),
+        Some("investigate") => investigate(&arguments[1..]),
         Some("-h" | "--help" | "help") | None => Ok(USAGE.to_string()),
         Some(other) => Err(format!("unknown command `{other}`\n\n{USAGE}")),
     }
@@ -276,9 +279,14 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
     if direct_only && reachable_from.is_empty() {
         return Err("--direct-only modifies --reachable-from".to_string());
     }
+    // One analysis for the expansion below and for the emitter after it.
+    // The emitter used to run its own, so a reachable-from decompile
+    // analysed the module twice and paid for the second one in full.
+    let shared_analysis = (!reachable_from.is_empty() || with_callees)
+        .then(|| unwasm_core::analysis::analyse(&module));
     if !reachable_from.is_empty() {
         let count = module.func_imports.len() + module.funcs.len();
-        let analysis = unwasm_core::analysis::analyse(&module);
+        let analysis = shared_analysis.as_ref().expect("computed above");
         for start in reachable_from {
             if start as usize >= count {
                 return Err(format!(
@@ -308,7 +316,7 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
         // One level, because that is the one you always want: reading a
         // function and needing the next is the same minute; needing the whole
         // transitive closure is the whole module again.
-        let analysis = unwasm_core::analysis::analyse(&module);
+        let analysis = shared_analysis.as_ref().expect("computed above");
         let import_count = module.func_imports.len() as u32;
         let callees: Vec<u32> = only
             .iter()
@@ -370,6 +378,7 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
                 promote_frames: level >= 1,
                 name_classes: level >= 2,
                 bare,
+                analysis: shared_analysis.clone(),
             },
         )
         .map_err(|error| error.to_string())?;
@@ -459,6 +468,7 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
                 promote_frames: level >= 1,
                 name_classes: level >= 2,
                 bare,
+                analysis: shared_analysis.clone(),
             },
         )
         .map_err(|error| error.to_string())?;
@@ -490,6 +500,7 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
             promote_frames: level >= 1,
             name_classes: level >= 2,
             bare,
+            analysis: shared_analysis.clone(),
         },
     )
     .map_err(|error| error.to_string())?;
@@ -541,6 +552,211 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
         files.len() - 1,
         module.funcs.len()
     ))
+}
+
+/// `investigate`: anchors in, resolved functions out, in one analysis.
+///
+/// The probe this replaces was a throwaway program that parsed the module
+/// once per question and rebuilt whatever depended on the parser to do it.
+/// Here every anchor is answered from the same parse and the same
+/// analysis, and nothing is decompiled: the report names the functions,
+/// their signatures, slots, callers and body hashes, and the trimming
+/// step after it is an ordinary `--only … --bare` decompile.
+fn investigate(arguments: &[String]) -> Result<String, String> {
+    if wants_help(arguments) {
+        return help_for("investigate");
+    }
+    let (path, rest_args) = positional(arguments, "investigate")?;
+    let mut request = unwasm_core::investigation::Request::default();
+    let mut json = false;
+    let mut destination = None;
+    let mut rest = rest_args.iter();
+    while let Some(argument) = rest.next() {
+        match argument.as_str() {
+            "--string" => request
+                .strings
+                .push(rest.next().ok_or("--string needs a text")?.clone()),
+            "--func" => {
+                let value = rest.next().ok_or("--func needs a function index")?;
+                for part in value.split(',').filter(|part| !part.is_empty()) {
+                    request.funcs.push(
+                        part.trim()
+                            .parse::<u32>()
+                            .map_err(|_| format!("--func takes indices, not `{part}`"))?,
+                    );
+                }
+            }
+            "--address" => {
+                let value = rest.next().ok_or("--address needs a number")?;
+                request.addresses.push(
+                    value
+                        .trim()
+                        .strip_prefix("0x")
+                        .map_or_else(
+                            || value.trim().parse::<i32>(),
+                            |hex| i32::from_str_radix(hex, 16),
+                        )
+                        .map_err(|_| format!("--address takes a number, not `{value}`"))?,
+                );
+            }
+            "--json" => json = true,
+            "-o" | "--output" => {
+                destination = Some(rest.next().ok_or("-o needs a path")?.clone());
+            }
+            other => return Err(unexpected("investigate", other)),
+        }
+    }
+    if destination.is_some() && !json {
+        return Err("-o writes the JSON report, so it needs --json".to_string());
+    }
+    if request.strings.is_empty() && request.funcs.is_empty() && request.addresses.is_empty() {
+        return Err("investigate needs an anchor: --string, --func or --address".to_string());
+    }
+
+    let bytes = std::fs::read(path).map_err(|error| format!("reading {path}: {error}"))?;
+    let module = Module::parse(&bytes).map_err(|error| error.to_string())?;
+    let analysis = unwasm_core::analysis::analyse(&module);
+    let report = unwasm_core::investigation::investigate(&module, &analysis, &bytes, &request);
+
+    if json {
+        let text = report.to_json();
+        return match destination {
+            Some(destination) => {
+                std::fs::write(&destination, &text)
+                    .map_err(|error| format!("writing {destination}: {error}"))?;
+                Ok(format!("wrote {destination}\n"))
+            }
+            None => Ok(text),
+        };
+    }
+
+    let mut out = format!(
+        "{} functions ({} imported), sha256 {}\n",
+        report.module.functions, report.module.imports, report.module.sha256
+    );
+    for anchor in &report.strings {
+        if anchor.matches.is_empty() {
+            let _ = writeln!(
+                out,
+                "string {:?}: no match in the data segments",
+                anchor.value
+            );
+            continue;
+        }
+        let mut ref_funcs: Vec<u32> = anchor
+            .references
+            .iter()
+            .map(|reference| reference.func)
+            .collect();
+        ref_funcs.sort_unstable();
+        ref_funcs.dedup();
+        let refs: Vec<String> = ref_funcs.iter().map(|func| format!("f{func}")).collect();
+        for found in &anchor.matches {
+            let _ = write!(
+                out,
+                "string {:?}: segment {} file {}",
+                anchor.value, found.segment, found.file_offset
+            );
+            match found.guest_address {
+                Some(guest) => {
+                    let _ = write!(out, " guest {guest}");
+                    if !refs.is_empty() {
+                        let _ = write!(out, ", referenced by {}", refs.join(", "));
+                    }
+                }
+                None => {
+                    let _ = write!(out, ", no guest address (segment not placed)");
+                }
+            }
+            out.push('\n');
+        }
+    }
+    for anchor in &report.addresses {
+        match &anchor.located {
+            Some(located) => {
+                let _ = writeln!(
+                    out,
+                    "address {}: segment {} file {}",
+                    anchor.value, located.segment, located.file_offset
+                );
+            }
+            None => {
+                let _ = writeln!(out, "address {}: no segment covers it", anchor.value);
+            }
+        }
+    }
+    for anchor in &report.func_anchors {
+        if !anchor.found {
+            let _ = writeln!(
+                out,
+                "func {}: the module has no such function",
+                anchor.index
+            );
+        }
+    }
+    for function in &report.functions {
+        let mut line = format!("f{}", function.index);
+        if let Some(name) = &function.name {
+            line.push_str(&format!(" {name}"));
+            if function.name_source == "derived_message" {
+                line.push_str(" (name guessed from a message)");
+            }
+        }
+        if let Some(signature) = &function.signature {
+            line.push_str(&format!(" {signature}"));
+        }
+        if !function.table_slots.is_empty() {
+            line.push_str(&format!(" slots [{}]", join_numbers(&function.table_slots)));
+        }
+        let _ = writeln!(out, "{line}");
+        let _ = writeln!(
+            out,
+            "  called by [{}], calls [{}], {} call sites, body {}",
+            join_numbers(&function.callers),
+            join_numbers(&function.callees),
+            function.call_sites,
+            function
+                .body_sha256
+                .as_deref()
+                .map_or_else(|| "none".to_string(), |hash| hash.to_string()),
+        );
+        if !function.indirect_candidates_from.is_empty() {
+            let candidates: Vec<String> = function
+                .indirect_candidates_from
+                .iter()
+                .map(|(caller, _)| caller.to_string())
+                .collect();
+            let _ = writeln!(
+                out,
+                "  could be reached through the table from {} (candidates, not callers)",
+                candidates.join(", ")
+            );
+        }
+    }
+    if !report.functions.is_empty() {
+        let ids: Vec<String> = report
+            .functions
+            .iter()
+            .map(|function| function.index.to_string())
+            .collect();
+        let _ = writeln!(
+            out,
+            "\nread them: unwasm decompile {path} --only {} --bare",
+            ids.join(",")
+        );
+    }
+    for limit in &report.limits {
+        let _ = writeln!(out, "limit: {limit}");
+    }
+    Ok(out)
+}
+
+fn join_numbers(values: &[u32]) -> String {
+    values
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn host(arguments: &[String]) -> Result<String, String> {
@@ -2197,6 +2413,25 @@ usage: unwasm patch <module.wasm> <offset> <value> -o <patched.wasm>
 
 Rewrites the `i32.const` at a file offset, keeping the encoding the same length
 so nothing else in the module moves.",
+    ),
+    (
+        "investigate",
+        "\
+usage: unwasm investigate <module.wasm> [--string <text>]... [--func <indices>]
+                         [--address <n>]... [--json] [-o <report.json>]
+
+Answers several anchors from one parse instead of one probe per question:
+where a string sits in the data, which functions push its address, and for
+each function resolved by index or by reference its signature, table slots,
+direct callers and callees, frame, body slice and body SHA-256. Indirect
+reach is listed as candidates, never as callers, and a name guessed from a
+log message says so. Nothing is decompiled, so there is no full output to
+trim afterwards.
+
+The brief form prints one screen. `--json` prints the versioned report
+(schema `unwasm-investigation/1`), deterministic and with no path in it,
+for an agent or a script to consume. Read the resolved functions with
+`unwasm decompile <module.wasm> --only <indices> --bare`.",
     ),
     (
         "inspect",

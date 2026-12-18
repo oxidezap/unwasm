@@ -817,6 +817,11 @@ pub struct Options {
     /// behaviour — it is a name and a doc comment — but it is a level 2 name:
     /// the *method* has no name in the module, only a position.
     pub name_classes: bool,
+    /// An analysis the caller already computed, reused instead of running
+    /// [`crate::analysis::analyse`] again here. Reachability expansion in
+    /// the CLI needs the same analysis the emitter does, and analysing a
+    /// module twice was the whole cost of asking.
+    pub analysis: Option<Analysis>,
 }
 
 /// Which functions a catalogue names, by index.
@@ -871,7 +876,10 @@ pub fn recognised_functions(
 ///
 /// As [`generate`].
 pub fn generate_options(module: &Module, options: &Options) -> Result<Vec<GeneratedFile>> {
-    let mut generator = Generator::new(module, options.layout);
+    let mut generator = match &options.analysis {
+        Some(analysis) => Generator::with_analysis(module, options.layout, analysis.clone()),
+        None => Generator::new(module, options.layout),
+    };
     generator.only = options.only.clone();
     generator.signatures = options.signatures.clone();
     generator.instrument = options.instrument_stores;
@@ -1019,10 +1027,14 @@ struct Generator<'a> {
 
 impl<'a> Generator<'a> {
     fn new(module: &'a Module, layout: Layout) -> Self {
+        Self::with_analysis(module, layout, analysis::analyse(module))
+    }
+
+    fn with_analysis(module: &'a Module, layout: Layout, analysis: Analysis) -> Self {
         Self {
             module,
             layout,
-            analysis: analysis::analyse(module),
+            analysis,
             out: String::new(),
             parts: Vec::new(),
             only: None,

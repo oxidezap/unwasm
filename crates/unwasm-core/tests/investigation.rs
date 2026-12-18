@@ -8,7 +8,7 @@
 
 mod common;
 
-use unwasm_core::{Module, analysis, codegen};
+use unwasm_core::{Module, analysis, codegen, investigation};
 
 /// Deliberately without `$names`: those become a name section, and the point
 /// here is a module that has none — which is every shipped one.
@@ -833,4 +833,228 @@ fn main() {
     assert!(lines[7].contains("slot 0 is empty"), "{}", lines[7]);
     assert!(lines[8].contains("arity"), "{}", lines[8]);
     assert!(lines[9].contains("empty"), "{}", lines[9]);
+}
+
+// ---- batch investigation ----
+
+#[test]
+fn one_investigation_answers_strings_and_indices_together() {
+    let wasm = common::assemble("investigate-batch", SAMPLE);
+    let module = Module::parse(&wasm).expect("valid");
+    let analysis = analysis::analyse(&module);
+    let report = investigation::investigate(
+        &module,
+        &analysis,
+        &wasm,
+        &investigation::Request {
+            strings: vec!["first_function: here".to_string()],
+            addresses: vec![200],
+            funcs: vec![3],
+        },
+    );
+
+    // The string anchor: exact guest address, segment, and the function
+    // that pushes it (function 1 is `first`).
+    let anchor = &report.strings[0];
+    assert_eq!(anchor.matches.len(), 1, "{anchor:?}");
+    assert_eq!(anchor.matches[0].guest_address, Some(100));
+    assert_eq!(anchor.matches[0].segment, 0);
+    assert_eq!(
+        &wasm[anchor.matches[0].file_offset as usize
+            ..anchor.matches[0].file_offset as usize + anchor.value.len()],
+        anchor.value.as_bytes(),
+        "the file offset lands on the string itself"
+    );
+    assert_eq!(
+        anchor
+            .references
+            .iter()
+            .map(|site| site.func)
+            .collect::<Vec<_>>(),
+        [1]
+    );
+
+    let address = &report.addresses[0];
+    assert_eq!(address.located.expect("covered").segment, 1);
+    assert_eq!(address.text.as_deref(), Some("second_function: there"));
+
+    // Function 1 was resolved by the string and 3 by index.
+    let indices: Vec<u32> = report.functions.iter().map(|f| f.index).collect();
+    assert_eq!(indices, [1, 3], "{report:?}");
+
+    let first = &report.functions[0];
+    assert_eq!(first.signature.as_deref(), Some("(i32) -> (i32)"));
+    assert_eq!(first.params, ["i32"]);
+    assert!(
+        first.table_slots.is_empty(),
+        "slot 2 holds function 2, not this one"
+    );
+    assert_eq!(report.functions[1].table_slots, [3]);
+    assert_eq!(first.exports, ["first"]);
+    // Body slice and hash agree with the file bytes at that offset.
+    let start = first.body_file_offset.expect("a body") as usize;
+    let length = first.body_length.expect("a body") as usize;
+    assert_eq!(
+        first.body_sha256.as_deref(),
+        Some(investigation::sha256_hex(&wasm[start..start + length]).as_str())
+    );
+    assert_eq!(report.module.sha256, investigation::sha256_hex(&wasm));
+    assert_eq!(
+        report.module.functions,
+        (module.func_imports.len() + module.funcs.len()) as u32
+    );
+}
+
+#[test]
+fn indirect_reach_is_a_candidate_not_a_caller() {
+    let wasm = common::assemble("investigate-indirect", CALLERS);
+    let module = Module::parse(&wasm).expect("valid");
+    let analysis = analysis::analyse(&module);
+    let report = investigation::investigate(
+        &module,
+        &analysis,
+        &wasm,
+        &investigation::Request {
+            funcs: vec![4],
+            ..Default::default()
+        },
+    );
+    let fact = &report.functions[0];
+    assert_eq!(fact.index, 4);
+    assert!(
+        fact.callers.is_empty(),
+        "nothing calls it directly: {fact:?}"
+    );
+    assert!(
+        fact.indirect_candidates_from.contains(&(2, 0)),
+        "function 2 calls indirectly with its type: {fact:?}"
+    );
+    let json = report.to_json();
+    assert!(json.contains(r#""certainty": "candidate""#), "{json}");
+    assert!(json.contains(r#""callers": []"#), "{json}");
+}
+
+#[test]
+fn a_string_in_two_segments_is_reported_twice_not_guessed_once() {
+    let wasm = common::assemble(
+        "investigate-ambiguous",
+        r#"(module
+            (memory (export "memory") 1)
+            (data (i32.const 100) "shared needle here\00")
+            (data (i32.const 300) "shared needle here\00")
+            (func (export "a") (result i32) i32.const 100 i32.load8_u)
+            (func (export "b") (result i32) i32.const 300 i32.load8_u))"#,
+    );
+    let module = Module::parse(&wasm).expect("valid");
+    let analysis = analysis::analyse(&module);
+    let report = investigation::investigate(
+        &module,
+        &analysis,
+        &wasm,
+        &investigation::Request {
+            strings: vec!["shared needle here".to_string()],
+            ..Default::default()
+        },
+    );
+    let anchor = &report.strings[0];
+    assert_eq!(anchor.matches.len(), 2, "{anchor:?}");
+    let guests: Vec<Option<i32>> = anchor.matches.iter().map(|m| m.guest_address).collect();
+    assert_eq!(guests, [Some(100), Some(300)]);
+    let refs: Vec<u32> = anchor.references.iter().map(|r| r.func).collect();
+    assert_eq!(refs, [0, 1], "both pushers, in order: {anchor:?}");
+}
+
+#[test]
+fn a_string_in_an_unplaced_passive_segment_has_no_guest_address() {
+    let wasm = common::assemble(
+        "investigate-passive",
+        r#"(module
+            (memory (export "memory") 1)
+            (data "passive needle text\00")
+            (func (export "f") (result i32) i32.const 1))"#,
+    );
+    let module = Module::parse(&wasm).expect("valid");
+    let analysis = analysis::analyse(&module);
+    let report = investigation::investigate(
+        &module,
+        &analysis,
+        &wasm,
+        &investigation::Request {
+            strings: vec!["passive needle text".to_string()],
+            ..Default::default()
+        },
+    );
+    let anchor = &report.strings[0];
+    assert_eq!(anchor.matches.len(), 1, "{anchor:?}");
+    assert_eq!(anchor.matches[0].guest_address, None);
+    assert!(
+        report
+            .limits
+            .iter()
+            .any(|limit| limit.contains("no recovered placement")),
+        "{:?}",
+        report.limits
+    );
+}
+
+#[test]
+fn absent_anchors_say_so_rather_than_guessing() {
+    let wasm = common::assemble("investigate-absent", SAMPLE);
+    let module = Module::parse(&wasm).expect("valid");
+    let analysis = analysis::analyse(&module);
+    let report = investigation::investigate(
+        &module,
+        &analysis,
+        &wasm,
+        &investigation::Request {
+            strings: vec!["no such text anywhere".to_string()],
+            addresses: vec![999_999],
+            funcs: vec![999],
+        },
+    );
+    assert!(report.strings[0].matches.is_empty());
+    assert!(report.strings[0].references.is_empty());
+    assert_eq!(report.addresses[0].located, None);
+    assert_eq!(report.func_anchors[0].index, 999);
+    assert!(!report.func_anchors[0].found);
+    assert!(report.functions.is_empty(), "nothing resolved: {report:?}");
+}
+
+#[test]
+fn the_investigation_json_is_versioned_deterministic_and_path_free() {
+    let wasm = common::assemble("investigate-json", SAMPLE);
+    let module = Module::parse(&wasm).expect("valid");
+    let analysis = analysis::analyse(&module);
+    let request = investigation::Request {
+        strings: vec!["second_function: there".to_string()],
+        addresses: vec![100],
+        funcs: vec![2],
+    };
+    let first = investigation::investigate(&module, &analysis, &wasm, &request).to_json();
+    let second = investigation::investigate(&module, &analysis, &wasm, &request).to_json();
+    assert_eq!(first, second, "same module, same anchors, same bytes");
+    assert!(
+        first.starts_with("{\n  \"schema\": \"unwasm-investigation/1\""),
+        "{first}"
+    );
+    assert!(
+        !first.contains("/home/"),
+        "no absolute path in the artifact:\n{first}"
+    );
+    common::assert_valid_json(&first);
+}
+
+#[test]
+fn level_zero_output_is_unchanged_by_the_investigation_surface() {
+    // The differential check the project rests on, run on the same module
+    // the investigation tests read: whatever the report says, the
+    // decompilation still agrees with V8 on value, trap and memory.
+    common::assert_agrees(
+        "investigate-level0",
+        &common::assemble("investigate-level0-wasm", SAMPLE),
+        &[
+            common::call("second", &[common::Arg::I32(21)]),
+            common::call("first", &[common::Arg::I32(21)]),
+        ],
+    );
 }
