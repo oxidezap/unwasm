@@ -786,8 +786,10 @@ exports in node. It exits 0 only when exactly two matches remain at
 distinct guest addresses, pushed by distinct functions, and the exports
 still return 115 and 116. It exits 1 when a valid module loses the
 property and 2 when a check fails or times out. A control with one copy
-of the string and an invalid file pin those two outcomes, and the test
-asserts the input file is byte for byte unchanged after shrinking.
+of the string and a control that keeps both sites but returns a wrong
+value pin exit 1 from each side of the predicate. An invalid file pins
+exit 2. The test asserts the input file is byte for byte unchanged after
+shrinking.
 
 ```console
 $ cargo test -p unwasm-cli --test shrink -- --nocapture

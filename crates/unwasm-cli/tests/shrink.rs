@@ -385,6 +385,22 @@ fn shrink_keeps_two_string_sites_and_their_execution() {
     let predicate = compile_predicate(&dir);
     let original_path = assemble(&dir, "original", &fixture(NEEDLE));
     let control_path = assemble(&dir, "control", &fixture("other needle here"));
+    // Both string sites stay, pushed by their own functions. `first`
+    // returns 116 instead of 115, so only the execution check can refuse
+    // this module. Without it the test would pass on the static property
+    // alone, which is the candidate the static-only variant produced.
+    let wrong_results_path = assemble(
+        &dir,
+        "wrong-results",
+        r#"(module
+            (memory (export "memory") 1)
+            (data (i32.const 100) "shared needle here\00")
+            (data (i32.const 300) "shared needle here\00")
+            (func (export "first") (result i32)
+                i32.const 100 i32.load8_u i32.const 1 i32.add)
+            (func (export "second") (result i32)
+                i32.const 300 i32.load8_u i32.const 1 i32.add))"#,
+    );
     let invalid_path = dir.join("invalid.wasm");
     std::fs::write(&invalid_path, b"not wasm").expect("writing the invalid module");
 
@@ -400,6 +416,11 @@ fn shrink_keeps_two_string_sites_and_their_execution() {
         predicate_exit(&predicate, &control_path),
         1,
         "a valid module without the property is property gone, not a check failure"
+    );
+    assert_eq!(
+        predicate_exit(&predicate, &wrong_results_path),
+        1,
+        "both string sites with a wrong export result is property gone through execution"
     );
     assert_eq!(
         predicate_exit(&predicate, &invalid_path),
