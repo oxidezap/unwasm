@@ -1,0 +1,127 @@
+name: Shrink recipe (manual)
+
+# Opt-in experiment for tools/shrink_fixture.py. It runs only when started
+# by hand. It fetches the corpus the way the captures job does, shrinks the
+# smallest capture in static mode, and uploads summary JSON only. No wasm
+# output, guest address, file offset or needle text leaves the runner.
+on:
+  workflow_dispatch:
+    inputs:
+      capture:
+        description: "Capture id from fixtures/captures.sha256"
+        type: string
+        default: "COs9e0Kj0ic"
+        required: true
+      attempts:
+        description: "wasm-tools shrink attempts"
+        type: string
+        default: "100"
+        required: true
+      seed:
+        description: "wasm-tools shrink seed"
+        type: string
+        default: "42"
+        required: true
+      check_reps:
+        description: "Predicate repetitions before and after"
+        type: string
+        default: "5"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  shrink:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.1'
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Install wasm-tools 1.264.0 with its pinned digest
+        run: |
+          version=1.264.0
+          digest=cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1
+          tarball="wasm-tools-${version}-x86_64-linux.tar.gz"
+          url="https://github.com/bytecodealliance/wasm-tools/releases/download/v${version}/${tarball}"
+          mkdir -p "$HOME/.local/bin" "$RUNNER_TEMP/wasm-tools"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/${tarball}"
+          echo "${digest}  $RUNNER_TEMP/${tarball}" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/${tarball}" -C "$RUNNER_TEMP/wasm-tools" --strip-components=1 \
+            "wasm-tools-${version}-x86_64-linux/wasm-tools"
+          cp "$RUNNER_TEMP/wasm-tools/wasm-tools" "$HOME/.local/bin/wasm-tools"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          wasm-tools --version
+
+      - name: Fetch the captures
+        run: cargo xt fetch-captures
+
+      - name: Build the CLI
+        run: cargo build -p unwasm-cli
+
+      - name: Synthetic self-check in linked mode
+        run: |
+          python3 tools/shrink_fixture.py self-check \
+            --unwasm "$PWD/target/debug/unwasm" \
+            --attempts "${{ inputs.attempts }}" \
+            --seed "${{ inputs.seed }}" \
+            --check-reps "${{ inputs.check_reps }}" \
+            --summary "$RUNNER_TEMP/synthetic-summary.json"
+
+      - name: Discover a needle on the capture
+        run: |
+          capture="${{ inputs.capture }}"
+          case "$capture" in
+            *[!A-Za-z0-9_-]*|'') echo "bad capture id" >&2; exit 1 ;;
+          esac
+          test -f "fixtures/wasm/${capture}.wasm"
+          python3 tools/shrink_fixture.py discover \
+            "fixtures/wasm/${capture}.wasm" \
+            --unwasm "$PWD/target/debug/unwasm" \
+            --out "$RUNNER_TEMP/needle.txt" \
+            --summary "$RUNNER_TEMP/discover-summary.json"
+
+      - name: Shrink the capture in static mode
+        run: |
+          capture="${{ inputs.capture }}"
+          cp "$PWD/tools/shrink_fixture.py" "$RUNNER_TEMP/shrink_fixture.py"
+          set +e
+          python3 tools/shrink_fixture.py shrink \
+            "fixtures/wasm/${capture}.wasm" \
+            -o "$RUNNER_TEMP/shrunk.wasm" \
+            --needle-file "$RUNNER_TEMP/needle.txt" \
+            --mode static \
+            --unwasm "$PWD/target/debug/unwasm" \
+            --attempts "${{ inputs.attempts }}" \
+            --seed "${{ inputs.seed }}" \
+            --check-reps "${{ inputs.check_reps }}" \
+            --shrink-timeout 900 \
+            --summary "$RUNNER_TEMP/capture-summary.json"
+          code=$?
+          set -e
+          # 0 preserved the property. 1 is a completed measurement with a
+          # null result. 2 is a tool or check failure and fails the run.
+          if [ "$code" -gt 1 ]; then exit "$code"; fi
+          echo "recipe exit ${code}" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: shrink-summaries
+          path: |
+            ${{ runner.temp }}/synthetic-summary.json
+            ${{ runner.temp }}/discover-summary.json
+            ${{ runner.temp }}/capture-summary.json
+          if-no-files-found: error
+          retention-days: 30
