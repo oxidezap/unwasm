@@ -1304,3 +1304,33 @@ fn indirect_candidates_match_by_signature_not_type_index() {
     let dispatcher = &report.functions[1];
     assert_eq!(dispatcher.indirect_calls[0].2, [0], "{dispatcher:?}");
 }
+
+#[test]
+fn two_segments_at_one_address_do_not_double_a_reference() {
+    // Both segments put the string at guest 100. One instruction pushes
+    // 100, and it is one reference however many segments agree.
+    let wasm = common::assemble(
+        "investigate-dedupe",
+        r#"(module
+            (memory (export "memory") 1)
+            (data (i32.const 100) "shared needle here\00")
+            (data (i32.const 100) "shared needle here\00")
+            (func (export "a") (result i32) i32.const 100 i32.load8_u))"#,
+    );
+    let module = Module::parse(&wasm).expect("valid");
+    let analysis = analysis::analyse(&module);
+    let report = investigation::investigate(
+        &module,
+        &analysis,
+        &wasm,
+        &investigation::Request {
+            strings: vec!["shared needle here".to_string()],
+            ..Default::default()
+        },
+        &digest,
+    );
+    let anchor = &report.strings[0];
+    assert_eq!(anchor.matches.len(), 2, "{anchor:?}");
+    assert_eq!(anchor.references.len(), 1, "{anchor:?}");
+    assert_eq!(anchor.references[0].address, 100);
+}

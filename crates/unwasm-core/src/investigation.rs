@@ -267,9 +267,15 @@ pub fn investigate(
     let mut strings = Vec::with_capacity(request.strings.len());
     let mut resolved: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     for (value, matches) in found_strings {
-        let mut references: Vec<RefSite> = matches
+        // One entry per pushing site, however many segments put the
+        // string at the same address: the sites are facts about the
+        // code, and counting one twice would overstate them.
+        let guests: std::collections::BTreeSet<i32> = matches
             .iter()
             .filter_map(|found| found.guest_address)
+            .collect();
+        let mut references: Vec<RefSite> = guests
+            .into_iter()
             .flat_map(|guest| {
                 reference_index
                     .get(&guest)

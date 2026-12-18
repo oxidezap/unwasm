@@ -218,3 +218,92 @@ fn the_brief_attributes_each_match_only_its_own_pushers() {
     assert!(line_for("300").contains("referenced by f1"), "{brief}");
     assert!(!line_for("300").contains("f0"), "{brief}");
 }
+
+#[test]
+fn a_quote_in_the_destination_name_does_not_break_the_map() {
+    let dir = scratch("quote-name");
+    // Assemble the sample again under this test's own scratch name.
+    let wat = dir.join("sample.wat");
+    std::fs::write(&wat, SAMPLE).expect("writing fixture");
+    let module = dir.join("sample.wasm");
+    let assembled = Command::new("wasm-tools")
+        .arg("parse")
+        .arg(&wat)
+        .arg("-o")
+        .arg(&module)
+        .output()
+        .expect("running wasm-tools");
+    assert!(assembled.status.success());
+
+    for name in ["we\"ird.rs", "back\\slash.rs"] {
+        let slice = dir.join(name);
+        let out = Command::new(env!("CARGO_BIN_EXE_unwasm"))
+            .arg("decompile")
+            .arg(&module)
+            .arg("--only")
+            .arg("1")
+            .arg("--bare")
+            .arg("--offsets")
+            .arg("-o")
+            .arg(&slice)
+            .output()
+            .expect("running unwasm");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let map = std::fs::read_to_string(dir.join("offsets.json")).expect("map beside");
+        let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+        assert!(
+            map.contains(&format!("\"file\": \"{escaped}\"")),
+            "escaped name for {name}:\n{map}"
+        );
+        assert_eq!(map.matches('{').count(), map.matches('}').count(), "{map}");
+    }
+}
+
+#[test]
+fn a_string_quoting_a_stub_line_is_not_a_stub() {
+    let dir = scratch("stub-text");
+    let wat = dir.join("sample.wat");
+    std::fs::write(
+        &wat,
+        r#"(module
+            (memory (export "memory") 1)
+            (data (i32.const 100) "function #1 was not decompiled\00")
+            (func (export "a") (result i32) i32.const 100 i32.load8_u)
+            (func (export "b") (result i32) i32.const 300 i32.load8_u))"#,
+    )
+    .expect("writing fixture");
+    let module = dir.join("sample.wasm");
+    let assembled = Command::new("wasm-tools")
+        .arg("parse")
+        .arg(&wat)
+        .arg("-o")
+        .arg(&module)
+        .output()
+        .expect("running wasm-tools");
+    assert!(assembled.status.success());
+
+    let slice = dir.join("slice.rs");
+    let out = Command::new(env!("CARGO_BIN_EXE_unwasm"))
+        .arg("decompile")
+        .arg(&module)
+        .arg("--only")
+        .arg("0")
+        .arg("-o")
+        .arg(&slice)
+        .output()
+        .expect("running unwasm");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        summary.contains("1 bodies and 1 stubs of 2 functions"),
+        "the quoted stub line in the data is not a stub: {summary}"
+    );
+}

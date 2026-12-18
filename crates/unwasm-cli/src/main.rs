@@ -336,11 +336,12 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
                 .to_string(),
         );
     }
-    let stubbed = if stub_recognised {
-        codegen::recognised_functions(&module, catalogue.as_ref().expect("just checked")).len()
+    let stubbed_set = if stub_recognised {
+        codegen::stubbed_by_catalogue(&module, catalogue.as_ref().expect("just checked"))
     } else {
-        0
+        std::collections::BTreeSet::new()
     };
+    let stubbed = stubbed_set.len();
 
     // `--bare` is meaningless without a selection: it *is* the selection,
     // emitted alone, and without one it would print the whole module with the
@@ -541,30 +542,13 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
             **index >= import_count && ((*index - import_count) as usize) < module.funcs.len()
         })
         .count();
-    // Stubs actually emitted for selected functions, read back from the
-    // output rather than inferred from the selection: `--stub-recognised`
-    // can stub a function the selection asked for in full, and counting
-    // it as a body would overstate what was written. Stub lines name
-    // their function (`function #n was not decompiled …`), so the count
-    // is the intersection with the selection, not every stub in the file.
-    let selected_stubs: usize = {
-        let mut stubbed_selected = std::collections::BTreeSet::new();
-        for file in &files {
-            let mut rest = file.contents.as_str();
-            while let Some(at) = rest.find("function #") {
-                let after = &rest[at + "function #".len()..];
-                let numbers: String = after.chars().take_while(char::is_ascii_digit).collect();
-                if let Ok(index) = numbers.parse::<u32>()
-                    && only.contains(&index)
-                {
-                    stubbed_selected.insert(index);
-                }
-                rest = after;
-            }
-        }
-        stubbed_selected.len()
-    };
-    let emitted_stubs = selected_stubs;
+    // Stubs among the selection, from the generator's own decision set
+    // rather than from searching the emitted text, where a string comment
+    // quoting "function #n" would read as a stub that was never written.
+    let emitted_stubs = only
+        .iter()
+        .filter(|index| stubbed_set.contains(index))
+        .count();
     let bodies = selected.saturating_sub(emitted_stubs);
     let stubs = if bare {
         emitted_stubs
@@ -620,7 +604,7 @@ fn decompile(arguments: &[String]) -> Result<String, String> {
             );
             let contents = offsets.contents.replace(
                 "\"file\": \"mod.rs\"",
-                &format!("\"file\": \"{destination_name}\""),
+                &format!("\"file\": \"{}\"", json_escape(&destination_name)),
             );
             std::fs::write(&at, &contents)
                 .map_err(|error| format!("writing {}: {error}", at.display()))?;
@@ -873,6 +857,26 @@ fn shell_quote(path: &str) -> String {
         return path.to_string();
     }
     format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+/// A string escaped for JSON. Filenames are user input here: a quote or
+/// a backslash in one would break the document or change what a reader
+/// sees, so the destination name goes through the same escaping the
+/// report writer uses.
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out
 }
 
 fn join_numbers(values: &[u32]) -> String {

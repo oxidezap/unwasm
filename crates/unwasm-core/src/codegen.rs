@@ -870,6 +870,26 @@ pub fn recognised_functions(
     recognised
 }
 
+/// The functions `--stub-recognised` would leave out: the catalogue hits.
+///
+/// This is the generator's own decision in `function()`, stated as a set
+/// so a caller can count bodies honestly without searching the emitted
+/// text for stub lines, where a coincidence in a string comment would
+/// read as a stub. Level 2 changes nothing here: a function a vtable
+/// named enters the generator's name map only when no catalogue named it
+/// first, and exactly those are the ones its stub filter excludes, so
+/// the stubbed set is the catalogue hits either way.
+#[must_use]
+pub fn stubbed_by_catalogue(
+    module: &Module,
+    signatures: &Signatures,
+) -> std::collections::BTreeSet<u32> {
+    recognised_functions(module, signatures)
+        .keys()
+        .copied()
+        .collect()
+}
+
 /// Generates with [`Options`].
 ///
 /// # Errors
